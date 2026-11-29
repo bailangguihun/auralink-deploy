@@ -17,6 +17,28 @@ def encoded(value):
     return (json.dumps(value, sort_keys=True, indent=2) + '\n').encode()
 
 
+class TavilyConfigurationTests(unittest.TestCase):
+    def test_tavily_appends_only_the_fixed_configuration(self):
+        def fields(prefix, values):
+            return ''.join(f'auralink.{prefix}.{key}: {json.dumps(value)}\n'
+                           for key, value in sorted(values.items())).encode()
+
+        assistant = {'enabled': True, 'execution.enabled': True}
+        knowledge = {'map-enabled': False}
+        vmm = {'enabled': True, 'token-file': '/root/autodl-tmp/artlive-r25-native-pg16/'
+               'handoff-production-20260923T062101Z/runtime/config/vmm-token',
+               'acceptance-owner-id': 1, 'acceptance-source-painting-id': 2, 'acceptance-duration-seconds': 5}
+        before = fields('assistant', assistant) + fields('knowledge', knowledge) + fields('vmm-managed', vmm)
+        expected = before + fields('assistant', business.TAVILY_CONFIGURATION)
+        config = {'assistant': {**assistant, **business.TAVILY_CONFIGURATION}, 'knowledge': knowledge, 'vmm': vmm,
+                  'before_sha256': business.sha(before), 'after_sha256': business.sha(expected)}
+        policy = {'upgrade': {'configuration': config}}
+        self.assertEqual(business.render_tavily_configuration(before, policy), expected)
+        config['before_sha256'] = business.sha(expected)
+        with self.assertRaisesRegex(business.Refused, 'successor_configuration_values'):
+            business.render_tavily_configuration(expected, policy)
+
+
 def fixture_policy(root, profile='map-enabled', isolation='nonroot-posix'):
     """Reusable explicit test approval; never usable as a production approval."""
     root = Path(root)
