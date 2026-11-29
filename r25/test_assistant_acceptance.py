@@ -133,6 +133,24 @@ class AssistantAcceptanceTests(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaisesRegex(Refused, 'retrieval_profile'):
                 self.verify(policy, replies)
 
+    def test_tavily_readiness_requires_both_reviewed_models(self):
+        policy, replies = fixture()
+        contract = policy['upgrade']['assistant']
+        contract.update(retrieval_profile='tavily-v1', web_search_model_ids=['text', 'vision'])
+        registry = replies[PATHS[2]][1]
+        for model, identity in zip(registry['models'], contract['web_search_model_ids']):
+            model['id'] = identity
+        registry.update(retrieval={'state': 'NOT_CONFIGURED'}, webSearch={'state': 'AVAILABLE'},
+                        executionCapabilities={'citationTypes': ['WEB_RESULT']})
+        self.assertEqual(self.verify(policy, replies)['web_search_ready_model_ids'], contract['web_search_model_ids'])
+        registry['models'][1]['configured'] = False
+        with self.assertRaisesRegex(Refused, 'tavily_models_not_ready'):
+            self.verify(policy, replies)
+        registry['models'][1]['configured'] = True
+        registry['webSearch']['state'] = 'NOT_CONFIGURED'
+        with self.assertRaisesRegex(Refused, 'tavily_not_ready'):
+            self.verify(policy, replies)
+
     def test_registry_model_safety_is_preserved(self):
         for mutation in ('duplicate', 'unsupported-images', 'none-configured'):
             policy, replies = fixture()

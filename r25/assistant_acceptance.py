@@ -61,13 +61,13 @@ def _storage(value, configured, history_only):
          'assistant_http_upload_mode')
 
 
-def _models(value, configured, retrieval_profile=None):
+def _models(value, configured, retrieval_profile=None, web_search_model_ids=None):
     digest = configured.get('execution.expected-config-sha256')
     must(type(digest) is str and re.fullmatch('[a-f0-9]{64}', digest) and
          type(value.get('contractVersion')) is int and value['contractVersion'] == 1 and
          value.get('configSha256') == digest, 'assistant_http_registry_binding')
-    must(retrieval_profile in (None, 'artwork-only-v1'), 'assistant_http_retrieval_profile')
-    if retrieval_profile == 'artwork-only-v1':
+    must(retrieval_profile in (None, 'artwork-only-v1', 'tavily-v1'), 'assistant_http_retrieval_profile')
+    if retrieval_profile in ('artwork-only-v1', 'tavily-v1'):
         # Current AI registry truthfully uses NOT_CONFIGURED when ragflow is
         # disabled. Per-run DISABLED is a different contract; neither a live
         # retrieval call nor a synthetic model answer belongs in this probe.
@@ -76,7 +76,7 @@ def _models(value, configured, retrieval_profile=None):
     models = value.get('models')
     must(type(models) is list and 1 <= len(models) <= 20, 'assistant_http_registry_models')
     identities = set()
-    usable = 0
+    usable = set()
     for model in models:
         must(type(model) is dict, 'assistant_http_registry_model')
         identity = model.get('id')
@@ -90,9 +90,19 @@ def _models(value, configured, retrieval_profile=None):
              type(capabilities.get('streaming')) is bool and
              capabilities.get('imageMimeTypes') == (['image/jpeg', 'image/png'] if capabilities['images'] else []),
              'assistant_http_registry_capabilities')
-        usable += int(model['configured'] and model['enabled'] and capabilities['streaming'])
-    must(usable > 0, 'assistant_http_no_configured_streaming_model')
-    return len(models), usable, digest
+        if model['configured'] and model['enabled'] and capabilities['streaming']:
+            usable.add(identity)
+    must(usable, 'assistant_http_no_configured_streaming_model')
+    if retrieval_profile == 'tavily-v1':
+        must(type(web_search_model_ids) is list and len(web_search_model_ids) == 2 and
+             all(type(model) is str for model in web_search_model_ids) and
+             len(set(web_search_model_ids)) == 2 and set(web_search_model_ids) <= usable,
+             'assistant_http_tavily_models_not_ready')
+        capabilities = value.get('executionCapabilities')
+        must(type(capabilities) is dict and type(capabilities.get('citationTypes')) is list and
+             'WEB_RESULT' in capabilities['citationTypes'] and value.get('webSearch') == {'state': 'AVAILABLE'},
+             'assistant_http_tavily_not_ready')
+    return len(models), len(usable), digest
 
 
 def verify_assistant_http(policy, *, get_authenticated, get=request):
@@ -114,12 +124,14 @@ def verify_assistant_http(policy, *, get_authenticated, get=request):
             configured['execution.expected-config-sha256'] = upgrade['successor']['ai_configuration']['after_sha256']
     mode = contract.get('mode')
     retrieval_profile = contract.get('retrieval_profile')
-    must(retrieval_profile in (None, 'artwork-only-v1'), 'assistant_http_retrieval_profile')
+    must(retrieval_profile in (None, 'artwork-only-v1', 'tavily-v1'), 'assistant_http_retrieval_profile')
     must(mode in ('disabled', 'history-only', 'enabled') and
          configured.get('enabled') is (mode != 'disabled') and
          configured.get('history-only') is (mode == 'history-only') and
          configured.get('execution.enabled') is (mode == 'enabled'),
          'assistant_http_policy_mode')
+    if retrieval_profile == 'tavily-v1':
+        must(mode == 'enabled', 'assistant_http_tavily_policy_mode')
     for path in PATHS:
         denied = json_response(path, 401, get=get)
         must(denied.get('status') == 401 and denied.get('code') == 'UNAUTHORIZED',
@@ -159,8 +171,10 @@ def verify_assistant_http(policy, *, get_authenticated, get=request):
         _unavailable(PATHS[2], {'ASSISTANT_EXECUTION_DISABLED', 'ASSISTANT_HISTORY_ONLY'}, get_authenticated)
     else:
         count, usable, digest = _models(json_response(PATHS[2], get=get_authenticated), configured,
-                                       retrieval_profile)
+                                       retrieval_profile, contract.get('web_search_model_ids'))
         receipt.update(registry_model_count=count, configured_streaming_model_count=usable,
                        registry_configuration_sha256=digest,
-                       ragflow_registry_disabled=True if retrieval_profile == 'artwork-only-v1' else None)
+                       ragflow_registry_disabled=True if retrieval_profile in ('artwork-only-v1', 'tavily-v1') else None)
+        if retrieval_profile == 'tavily-v1':
+            receipt['web_search_ready_model_ids'] = list(contract['web_search_model_ids'])
     return receipt

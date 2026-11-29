@@ -133,8 +133,16 @@ def validate_contract(value):
     # Optional for already retained S4 fixtures/records; the first-release
     # candidate explicitly selects this closed profile. It is approval-bound
     # with the full AI configuration digest, not an environment toggle.
-    must(value.get('retrieval_profile') in (None, 'artwork-only-v1'),
+    profile = value.get('retrieval_profile')
+    must(profile in (None, 'artwork-only-v1', 'tavily-v1'),
          'assistant_retrieval_profile')
+    model_ids = value.get('web_search_model_ids')
+    if profile == 'tavily-v1':
+        must(value['mode'] == 'enabled' and len(value['migrations']) == 18,
+             'assistant_tavily_requires_v018')
+        must(model_ids == ['text', 'vision'], 'assistant_tavily_model_binding')
+    else:
+        must('web_search_model_ids' not in value, 'assistant_tavily_model_binding')
     # No placeholder production quota/retention approval from isolated defaults.
     must(value.get('policy_status') in ('ISOLATED_TEST_ONLY','PRODUCTION_REVIEWED'), 'assistant_policy_status')
     if 'backup_policy' in value:
