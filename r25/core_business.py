@@ -32,6 +32,12 @@ MANAGED_CORE_SCHEMAS = (
 )
 VERIFIED_REPOSITORIES = (CURRENT_REPOSITORY, REPOSITORY)
 CONFIG_KEYS = ('snapshot-root', 'graph-sha256', 'stats-sha256', 'map-enabled', 'china-sha256')
+TAVILY_CONFIGURATION = {
+    'web-search.enabled': True,
+    'web-search.provider': 'tavily',
+    'web-search.token-file': '/root/autodl-tmp/artlive-r25-native-pg16/'
+                             'handoff-production-20260923T062101Z/runtime/config/tavily.key',
+}
 ASSETS = {'poetry-graph.json': 'graph-sha256', 'poetry-stats.json': 'stats-sha256',
           'china.json': 'china-sha256'}
 RUNTIME_MODULES = frozenset(('core_acceptance.py', 'core_business.py', 'core_publish.py',
@@ -302,6 +308,12 @@ def validate_policy(policy):
         must(up['assistant']['artifacts']['core']['sha256']==identity['artifact_sha256'] and
              up['assistant']['configuration_sha256']==config['after_sha256'] and
              up['assistant']['compatible_recovery_jar_sha256']==baseline['artifact_sha256'],'assistant_policy_binding')
+        web_search = {key: item for key, item in config['assistant'].items() if key.startswith('web-search.')}
+        if up['assistant'].get('retrieval_profile') == 'tavily-v1':
+            must(web_search == TAVILY_CONFIGURATION and web_search.get('web-search.enabled') is True and
+                 managed and 'successor' not in up, 'tavily_configuration_binding')
+        else:
+            must(not web_search, 'tavily_configuration_requires_profile')
     return policy
 
 
@@ -343,6 +355,9 @@ def render_configuration(before, policy):
         raise Refused('business_configuration_encoding') from error
     if policy['upgrade'].get('core_followup',{}).get('schema')=='R25_MANAGED_VMM_CORE_FOLLOWUP_V1':
         return render_managed_vmm_configuration(before,policy)
+    if (policy['upgrade'].get('assistant', {}).get('retrieval_profile') == 'tavily-v1' and
+            config['before_sha256'] != config['after_sha256']):
+        return render_tavily_configuration(before, policy)
     if 'successor' in policy['upgrade'] or 'core_followup' in policy['upgrade']:
         (validate_successor if 'successor' in policy['upgrade'] else validate_core_followup)(policy)
         validate_existing_assistant_configuration(before, policy)
@@ -416,7 +431,9 @@ def validate_core_followup(policy):
     # Its accepted baseline policy remains older; the guard must bind this
     # identity to the exact immutable predecessor, not to the control SHA.
     digest(up['assistant']['baseline_policy_sha256'])
-    must((config['before_sha256']!=config['after_sha256'] if first_managed else config['before_sha256']==config['after_sha256']) and
+    tavily = up['assistant'].get('retrieval_profile') == 'tavily-v1'
+    must((config['before_sha256']!=config['after_sha256'] if first_managed else
+          tavily or config['before_sha256']==config['after_sha256']) and
          config['assistant']['execution.expected-config-sha256']==value['ai_configuration_sha256'] and
          (repair or up['assistant']['baseline_policy_sha256']==value['predecessor_policy_sha256']), 'core_followup_configuration_binding')
     if managed:validate_managed_vmm_configuration(config.get('vmm'))
@@ -488,9 +505,10 @@ def validate_successor(policy):
     return value
 
 
-def validate_existing_assistant_configuration(raw, policy):
+def validate_existing_assistant_configuration(raw, policy, *, expected_values=None):
     """Require the exact already installed dotted-property representation."""
-    text = raw.decode('utf-8'); values = policy['upgrade']['configuration']['assistant']
+    text = raw.decode('utf-8')
+    values = policy['upgrade']['configuration']['assistant'] if expected_values is None else expected_values
     must(not any(x in text for x in ('\x00','\t')) and not any(
         x.startswith(('---','...','%')) for x in text.splitlines()), 'successor_configuration_syntax')
     actual = {}
@@ -503,6 +521,22 @@ def validate_existing_assistant_configuration(raw, policy):
     for key, value in policy['upgrade']['configuration']['knowledge'].items():
         must(text.splitlines().count('auralink.knowledge.' + key + ': ' + json.dumps(value,ensure_ascii=True)) == 1,
              'successor_knowledge_configuration')
+
+
+def render_tavily_configuration(before, policy):
+    """Add only the fixed Tavily properties to the reviewed Core configuration."""
+    config = policy['upgrade']['configuration']
+    expected_before = {key: value for key, value in config['assistant'].items()
+                       if key not in TAVILY_CONFIGURATION}
+    must(sha(before) == config['before_sha256'], 'tavily_configuration_before')
+    validate_existing_assistant_configuration(before, policy, expected_values=expected_before)
+    validate_existing_managed_vmm_configuration(before, policy)
+    after = before + (b'' if before.endswith(b'\n') else b'\n')
+    for key, value in sorted(TAVILY_CONFIGURATION.items()):
+        after += ('auralink.assistant.' + key + ': ' + json.dumps(value, ensure_ascii=True) + '\n').encode()
+    validate_existing_assistant_configuration(after, policy)
+    must(sha(after) == config['after_sha256'], 'tavily_configuration_after')
+    return after
 
 
 def render_successor_configuration(before, policy):
