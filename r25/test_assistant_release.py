@@ -32,6 +32,36 @@ class AssistantGuards(unittest.TestCase):
         self.assertEqual(ar.MIGRATION_SHA256['V014__assistant_records.sql'],'7f073ba6c5504e2aeb60b210474c27be81733ff34617ba81b82bfed4eb9b5bcd')
         self.assertEqual(ar.MIGRATION_SHA256['V015__assistant_execution.sql'],'f4f53364d20a6e62c97de9978755944e238dd24600f7da0904b822bea4ba9685')
 
+    def test_v018_requires_pinned_bytes_and_matching_physical_constraint(self):
+        migrations = [*ar.MIGRATION_SHA256.items(), *ar.MIGRATION_EXTENSIONS]
+        entries = [{'version':name[:4], 'name':name, 'sha256':digest, 'path':'/fixture/'+name}
+                   for name, digest in migrations]
+        ledger = [{key:entry[key] for key in ('version','sha256')} for entry in entries]
+        studio = '{"columns":[{"type":"timestamp without time zone","nullable":"YES","default":null}],"indexes":[{"definition":"CREATE INDEX idx_creations_visible_history ON public.creations USING btree (user_id, created_at DESC, public_id DESC) WHERE (history_deleted_at IS NULL)","valid":true,"ready":true}]}'
+
+        class Database:
+            def __init__(self, versions, constraint):
+                self.versions = versions
+                self.constraint = constraint
+
+            def ledger(self):
+                return ledger[:self.versions]
+
+            def query(self, sql):
+                return ar.json.dumps([self.constraint]) if sql == ar.WEB_CITATION_CONSTRAINT_SQL else studio
+
+        with patch.object(ar,'regular') as regular:
+            self.assertEqual(len(ar.inspect_schema(Database(17,ar.ARTWORK_DOCUMENT_CONSTRAINT),entries)['versions']),17)
+            self.assertEqual(len(ar.inspect_schema(Database(18,ar.WEB_CITATION_CONSTRAINT),entries)['versions']),18)
+            regular.assert_any_call('/fixture/'+ar.WEB_CITATION_MIGRATION[0],ar.WEB_CITATION_MIGRATION[1])
+            with self.assertRaisesRegex(ar.Refused,'web_citation_physical_schema_conflict'):
+                ar.inspect_schema(Database(18,ar.ARTWORK_DOCUMENT_CONSTRAINT),entries)
+            with self.assertRaisesRegex(ar.Refused,'assistant_unsupported_schema'):
+                ar.inspect_schema(Database(16,ar.ARTWORK_DOCUMENT_CONSTRAINT),entries)
+            entries[-1]['sha256'] = 'f'*64
+            with self.assertRaisesRegex(ar.Refused,'assistant_unreviewed_migration_bytes'):
+                ar.migration_inventory(entries)
+
     def test_private_namespace_permissions_and_foreign_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);os.chmod(root,0o700)
