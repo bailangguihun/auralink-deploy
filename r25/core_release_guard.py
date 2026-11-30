@@ -233,6 +233,23 @@ def render_assistant_rollout_successor_policy(old, plan):
         must('assistant_release.py' in plan['files'] and 'assistant_release.py' in value['runtime_modules'],
              'catalog_admin_migration_controller')
         assistant['migrations'] = deepcopy(migrations)
+    config = upgrade['configuration']
+    proof = plan['successor'].get('tavily')
+    if proof is not None:
+        must(assistant.get('retrieval_profile') != 'tavily-v1' and assistant.get('mode') == 'enabled'
+             and len(assistant['migrations']) >= 18 and 'assistant_acceptance.py' in plan['files']
+             and 'assistant_acceptance.py' in value['runtime_modules'],
+             'illustration_tavily_predecessor')
+        before = config['after_sha256']
+        after = digest_value(proof['after_sha256'])
+        must(before != after, 'illustration_tavily_configuration_unchanged')
+        config.update(before_sha256=before, after_sha256=after)
+        config['assistant'].update(deepcopy(proof['configuration']))
+        assistant.update(retrieval_profile='tavily-v1', web_search_model_ids=['text', 'vision'],
+                         configuration_sha256=after)
+    elif assistant.get('retrieval_profile') == 'tavily-v1':
+        # The previous candidate is now the rollback target, with Tavily already configured.
+        config['before_sha256'] = config['after_sha256']
     assistant.update(baseline_policy_sha256=old_sha,
                      baseline_payload_fingerprint=prior['payload_fingerprint'],
                      compatible_recovery_jar_sha256=baseline['artifact_sha256'],

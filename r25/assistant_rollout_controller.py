@@ -130,6 +130,13 @@ def validate(plan):
 
 def validate_successor(value):
     fields = {'candidate', 'web', 'core_journal_sha256', 'ai_journal_sha256', 'ai_snapshot_sha256'}
+    if 'tavily' in value:
+        fields.add('tavily')
+        tavily = value['tavily']
+        _fields(tavily, {'configuration', 'after_sha256'}, 'illustration_tavily_fields')
+        _fields(tavily['configuration'], {'web-search.enabled', 'web-search.provider', 'web-search.token-file'},
+                'illustration_tavily_configuration')
+        guard.digest_value(tavily['after_sha256'])
     if 'migrations' in value:
         fields.add('migrations')
         migrations = value['migrations']
@@ -172,7 +179,8 @@ def files(plan):
     if plan.get('schema') != SUCCESSOR:
         return FILES
     migration_files = ('assistant_release.py',) if 'migrations' in plan.get('successor', {}) else ()
-    return FILES + SUCCESSOR_FILES + migration_files
+    tavily_files = ('assistant_acceptance.py',) if 'tavily' in plan.get('successor', {}) else ()
+    return FILES + SUCCESSOR_FILES + migration_files + tavily_files
 
 
 def entries(plan):

@@ -19,6 +19,7 @@ import assistant_backup
 import assistant_rollout_controller as controller
 import core_release_guard as guard
 import core_publish
+from core_acceptance import authenticated_request
 from core_runtime import LIVE_FILES, env_values, replace_env
 from publisher_transaction import Refused
 from upgrade_assistant_controller import service_identities
@@ -344,15 +345,35 @@ def catalog_admin_migrations(previous, release):
     return previous + suffix
 
 
+def tavily_successor_configuration(rt, old, evidence, bundle, files):
+    upgrade = old['upgrade']
+    assistant = upgrade['assistant']
+    guard.must(assistant['mode'] == 'enabled' and assistant.get('retrieval_profile') != 'tavily-v1'
+               and len(evidence.get('migrations', assistant['migrations'])) >= 18,
+               'illustration_tavily_predecessor')
+    config = copy.deepcopy(upgrade['configuration'])
+    acceptance = guard.source_module(bundle/'assistant_acceptance.py', 'illustration_tavily_acceptance',
+                                     files['assistant_acceptance.py'])
+    token = rt.read(guard.STORE/'ACCEPTANCE_SESSION.json').get('bearer')
+    acceptance.verify_tavily_ai_capability(config['assistant'], get_authenticated=authenticated_request(token))
+    business = guard.source_module(bundle/'core_business.py', 'illustration_tavily_business',
+                                   files['core_business.py'])
+    config['before_sha256'] = config['after_sha256']
+    before = guard.read_file(LIVE_FILES['application'], expected=config['before_sha256'])
+    config['assistant'].update(business.TAVILY_CONFIGURATION)
+    after = business.render_tavily_configuration(before, {'upgrade': {'configuration': config}}, verify_after=False)
+    return {'configuration': business.TAVILY_CONFIGURATION, 'after_sha256': sha(after)}
+
+
 def prepare_successor(rt, request_sha256):
     request_sha256 = guard.digest_value(request_sha256)
     inputs = guard.STORE/'assistant-rollout-successor-requests'/request_sha256
     request = rt.read(inputs/'request.json', request_sha256)
     fields = {'schema', 'deploy', 'vmm', 'community', 'core', 'web', 'review_evidence_sha256'}
-    guard.must(request['schema'] == SUCCESSOR_REQUEST and (
-        request.keys() == fields or
-        (request.keys() == fields | {'migration_target'} and request['migration_target'] == 'V019')
-    ), 'illustration_successor_request')
+    optional = {'migration_target': 'V019', 'retrieval_profile': 'tavily-v1'}
+    guard.must(request['schema'] == SUCCESSOR_REQUEST and fields <= request.keys() <= fields | optional.keys()
+               and all(request[key] == optional[key] for key in request.keys() & optional.keys()),
+               'illustration_successor_request')
     review = guard.read_file(inputs/'review.json', expected=request['review_evidence_sha256'])
     guard.strict_json(review)
     with upgrade_lease(rt):
@@ -383,6 +404,8 @@ def prepare_successor(rt, request_sha256):
             evidence['migrations'] = release.migration_inventory(
                 catalog_admin_migrations(old['upgrade']['assistant']['migrations'], release)
             )
+        if 'retrieval_profile' in request:
+            evidence['tavily'] = tavily_successor_configuration(rt, old, evidence, bundle, files)
         if repeated:
             evidence['ai_snapshot_core'] = parent['successor'].get('ai_snapshot_core', parent['current_release'])
         controller.validate_successor(evidence)
