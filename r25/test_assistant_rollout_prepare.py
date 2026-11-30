@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import importlib.util
+from contextlib import nullcontext
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import assistant_rollout_prepare as prepare
 import core_release_guard as guard
+from publisher_transaction import Release
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,6 +78,61 @@ class FormalInputs(unittest.TestCase):
                 (path/'manifest.json').write_bytes(manifest)
                 files = self.run_verify(path, archive, manifest, expected)
                 self.assertEqual(tuple(files), expected)
+
+
+class CriticSuccessorPreflight(unittest.TestCase):
+    def setUp(self):
+        self.core = Release('1'*40, '1'*64, '2'*64)
+        self.ai = {'commit_sha': '2'*40, 'source_tree_sha256': '3'*64, 'record_sha256': '4'*64}
+        self.candidate = {'commit': '3'*40, 'run_id': '123', 'run_attempt': '1',
+                          'manifest_sha256': '5'*64, 'archive_sha256': '6'*64}
+        self.request = {'schema': prepare.CRITIC_PREFLIGHT_REQUEST, 'candidate': self.candidate}
+        self.guide = 'guide_service/main.py'
+        self.critic = 'critic-service/app/assistant/execution.py'
+        self.old_files = {name: {'path': name, 'bytes': 10, 'sha256': 'a'*64}
+                          for name in (self.guide, self.critic)}
+        self.manifest = {'schema': prepare.ai_release_candidate.ASSISTANT_SCHEMA, 'dependency_sha256': {},
+                         'source_tree_sha256': '7'*64,
+                         'files': [self.old_files[self.guide], dict(self.old_files[self.critic], sha256='b'*64)]}
+        self.runtime = Mock()
+        self.runtime.read.side_effect = [self.request, self.manifest]
+        self.runtime.current.return_value = self.core
+        self.runtime.identity.return_value = {'sha256': 'c'*64}
+
+    def inspect(self):
+        value = {'upgrade': {'core_followup': {'schema': guard.ASSISTANT_ILLUSTRATION_SUCCESSOR_SCHEMA,
+                                                'ai_policy_sha256': 'd'*64, 'ai_configuration_sha256': 'e'*64}}}
+        approval = {'operational': {'policy': {'after_sha256': 'f'*64}}}
+        with patch.object(prepare, 'upgrade_lease', return_value=nullcontext()), \
+                patch.object(guard, 'policy', return_value=value), \
+                patch.object(guard, 'load_assistant_rollout_approval',
+                             return_value=(approval, Path('0'*64), 'INSTALLED')), \
+                patch.object(guard, 'verify_assistant_rollout_ai', return_value=self.ai), \
+                patch.object(guard, 'private_record', side_effect=[{'dependency_sha256': {}}, {}]), \
+                patch.object(guard, '_rollout_ai_inventory', return_value=self.old_files), \
+                patch.object(guard, 'read_file', return_value=b'archive'), \
+                patch.object(guard, 'frontend_digests', return_value={}), \
+                patch.object(prepare.ai_release_candidate, 'verify', return_value=self.manifest):
+            return prepare.inspect_critic_successor(self.runtime, '0'*64)
+
+    def test_exports_read_only_evidence_for_exact_critic_candidate(self):
+        result = self.inspect()
+        self.runtime.verify_current.assert_called_once_with(self.core)
+        self.assertEqual(result['current_ai'], self.ai)
+        self.assertEqual(result['candidate'], {**self.candidate, 'source_tree_sha256': '7'*64})
+        self.assertEqual(result['changed_paths'], [self.critic])
+        self.assertEqual(result['outcome'], 'CRITIC_SUCCESSOR_PREFLIGHT_VERIFIED_NOT_APPROVED')
+        self.runtime.storage.assert_not_called()
+
+    def test_refuses_guide_changes(self):
+        self.manifest['files'][0] = dict(self.old_files[self.guide], sha256='c'*64)
+        with self.assertRaisesRegex(guard.Refused, 'illustration_critic_preflight_source_only'):
+            self.inspect()
+
+    def test_refuses_dependency_changes(self):
+        self.manifest['dependency_sha256'] = {'critic-service/requirements.txt': 'c'*64}
+        with self.assertRaisesRegex(guard.Refused, 'illustration_critic_preflight_dependencies'):
+            self.inspect()
 
 
 if __name__ == '__main__':

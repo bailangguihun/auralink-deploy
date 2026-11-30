@@ -25,6 +25,12 @@
 
 启用 Tavily 前，运行中的 Critic 必须已发布并通过当前 Core 的认证模型接口声明 `WEB_RESULT`，同时提供已配置的 `text` 和 `vision` 模型。准备阶段只读取模型接口。数据库已绑定 V018 或更高版本时可沿用现有迁移，否则同轮使用 `migration_target: V019`。生产密钥文件须预先按现有密钥管理流程配置。审批计划只绑定配置及其摘要，Core 发布事务才写入新配置。验收要求模型接口返回 `webSearch.state=AVAILABLE`。后续 Core 发布沿用已启用的配置及其摘要。
 
+### Critic 后继候选的只读预检
+
+将正式 AI 候选的 manifest 和 archive 放入原 AI publisher 为该提交和运行产生的 incoming 目录。由操作方在 Core 发布存储的 `assistant-critic-preflight-requests/<请求 SHA-256>/request.json` 保存 0600 的请求文件。请求包含 `schema: R25_ILLUSTRATION_CRITIC_PREFLIGHT_REQUEST_V1` 和 `candidate`。候选包含 `commit`、`run_id`、`run_attempt`、`manifest_sha256` 与 `archive_sha256`。
+
+使用正式控制器包的 `assistant_rollout_prepare.py inspect-critic-successor --request-sha256 <请求摘要>`。命令在原共享锁下验证当前生产 Core、AI、已安装审批和 AI 候选，拒绝 Guide、依赖或源码清单变化。输出包含当前版本、相关指针摘要和候选文件变更，供私有审批核对。`CRITIC_SUCCESSOR_PREFLIGHT_VERIFIED_NOT_APPROVED` 只表示预检通过。正式切换还需支持独立 Critic 后继事务的受审控制器及回退路径。
+
 ## 安装和验收
 
 1. 从已核验的 Deploy 控制器候选目录运行 `assistant_rollout_prepare.py prepare-successor --request-sha256 <请求摘要>`。它通过现有共享锁读取安装状态、制品和回执，生成 `UNSIGNED_PLAN.json`。原 Core、AI 必须都已提交，且当前兼容性和服务身份能通过预检。
