@@ -18,6 +18,7 @@
 | `review_evidence_sha256` | 私有审核记录 `review.json` 的摘要 |
 | `migration_target` | 需要启用 Catalog Admin 迁移时设为 `V019`。从已绑定的 V017 或 V018 继续 |
 | `retrieval_profile` | 本轮首次启用联网搜索时设为 `tavily-v1`。Core、迁移和配置摘要均随本轮审批绑定 |
+| `critic_preflight_request_sha256` | 可选。绑定已验证的 Critic 预检请求和唯一 AI 候选。Tavily 配置在 Critic 提交后的下一轮审批启用 |
 
 `receipt_stamp` 是旧 Web 至候选 Web 的已提交切换目录名后缀。准备阶段的线上选择必须是原 Web。候选回执、选择和引用文件均应留存。新 Core 提交后，使用同一 Web Actions 制品再次发布，以取得时间晚于 Core 提交的新回执。
 
@@ -29,7 +30,11 @@
 
 将正式 AI 候选的 manifest 和 archive 放入原 AI publisher 为该提交和运行产生的 incoming 目录。由操作方在 Core 发布存储的 `assistant-critic-preflight-requests/<请求 SHA-256>/request.json` 保存 0600 的请求文件。请求包含 `schema: R25_ILLUSTRATION_CRITIC_PREFLIGHT_REQUEST_V1` 和 `candidate`。候选包含 `commit`、`run_id`、`run_attempt`、`manifest_sha256` 与 `archive_sha256`。
 
-使用正式控制器包的 `assistant_rollout_prepare.py inspect-critic-successor --request-sha256 <请求摘要>`。命令在原共享锁下验证当前生产 Core、AI、已安装审批和 AI 候选，拒绝 Guide、依赖或源码清单变化。输出包含当前版本、相关指针摘要和候选文件变更，供私有审批核对。`CRITIC_SUCCESSOR_PREFLIGHT_VERIFIED_NOT_APPROVED` 只表示预检通过。正式切换还需支持独立 Critic 后继事务的受审控制器及回退路径。
+使用正式控制器包的 `assistant_rollout_prepare.py inspect-critic-successor --request-sha256 <请求摘要>`。命令在原共享锁下验证当前生产 Core、AI、已安装审批和 AI 候选，拒绝 Guide、依赖或源码清单变化。输出包含当前版本、相关指针摘要和候选文件变更，供私有审批核对。`CRITIC_SUCCESSOR_PREFLIGHT_VERIFIED_NOT_APPROVED` 只表示预检通过。
+
+将同一请求摘要作为 `critic_preflight_request_sha256` 加入后继控制器申请。准备程序在共享锁内重核输入，生成绑定候选和回退前像的控制器计划。批准并安装后继控制器，再提交已绑定的 Core 与 Web。之后可用现有 `ai_publish.py publish` 提交该计划指定的同一 AI 提交、Actions 运行和尝试号。候选启动后必须经当前 Core 的认证模型接口确认 `WEB_RESULT` 以及 `text`、`vision` 可用。旧 Critic 无需通过新能力验收。
+
+中断时按原 `ai_publish.py recover --transaction <事务 ID>` 处理。若已提交，使用同一事务的 `rollback`。含 Critic 切换的 Core 回滚必须先完成 Critic 恢复。下一轮 Core 计划可以沿用已提交的新 Critic 及其原始快照，再启用 Tavily。
 
 ## 安装和验收
 

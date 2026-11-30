@@ -616,11 +616,20 @@ def load_assistant_rollout_ancestry(approval, *, read=None):
 
         prior_proof = parent['successor']
         anchor = prior_proof.get('ai_snapshot_core', parent['current_release'])
-        must(proof['ai_snapshot_core'] == anchor and
-             child['current_ai_release'] == parent['current_ai_release'] and
-             all(proof[key] == prior_proof[key] for key in ('ai_journal_sha256', 'ai_snapshot_sha256')) and
-             all(rollout[key] == original[key] for key in ('ai_candidate', 'ai_active_sha256', 'ai_current_sha256')),
-             'illustration_successor_ai_parent')
+        must(rollout['ai_candidate'] == original['ai_candidate'], 'illustration_successor_ai_parent')
+        if child['current_ai_release'] == parent['current_ai_release']:
+            must(proof['ai_snapshot_core'] == anchor and
+                 all(proof[key] == prior_proof[key] for key in ('ai_journal_sha256', 'ai_snapshot_sha256')) and
+                 all(rollout[key] == original[key] for key in ('ai_active_sha256', 'ai_current_sha256')),
+                 'illustration_successor_ai_parent')
+        else:
+            critic = prior_proof.get('critic_candidate', {})
+            reference = child['current_ai_release']
+            must(proof['ai_snapshot_core'] == child['current_release'] and
+                 all(reference[key] == critic.get(key) for key in ('commit_sha', 'source_tree_sha256')) and
+                 all(proof['ai_snapshot_core'].get(key) == prior_proof['candidate'][key]
+                     for key in ('commit_sha', 'artifact_sha256')),
+                 'illustration_successor_critic_parent')
         web = prior_proof['web']
         must(child['frontend'] == {key: web[key] for key in ('selection_sha256', 'reference_sha256')} and
              rollout['web_commit'] == web['commit_sha'], 'illustration_successor_web_parent')
@@ -874,6 +883,9 @@ def verify_assistant_rollout_ai(value, *, candidate=None, for_start=True):
     """Verify a complete AI side for startup, or known bytes during recovery."""
     approval, folder, controller_phase = load_assistant_rollout_approval(value)
     if is_assistant_rollout_successor(value):
+        if 'critic_candidate' in approval['successor']:
+            must(candidate is None or controller_phase == 'INSTALLED', 'illustration_ai_controller_not_installed')
+            return verify_critic_successor(value, approval, folder, candidate=candidate, for_start=for_start)
         must(candidate is None, 'illustration_successor_ai_is_frozen')
         return verify_assistant_rollout_successor_ai(value, approval, folder, for_start=for_start)
     if controller_phase == 'VERIFY_INTENT':
@@ -955,13 +967,15 @@ def verify_assistant_rollout_ai(value, *, candidate=None, for_start=True):
 
 
 
-def verify_assistant_rollout_successor_ai(value, approval, folder, *, for_start):
+def successor_ai_baseline(value, approval, folder, *, retained=False):
     proof = approval['successor']
     ref = approval['current_ai_release']
     store = ROOT / 'runtime/ai-publications'
     pointers = approval['assistant_rollout']
-    current = private_record(store / 'CURRENT.json', pointers['ai_current_sha256'])
-    active = private_record(store / 'ACTIVE.json', pointers['ai_active_sha256'])
+    current_path = folder / 'before/ILLUSTRATION_AI_CURRENT.json' if retained else store / 'CURRENT.json'
+    active_path = folder / 'before/ILLUSTRATION_AI_ACTIVE.json' if retained else store / 'ACTIVE.json'
+    current = private_record(current_path, pointers['ai_current_sha256'])
+    active = private_record(active_path, pointers['ai_active_sha256'])
     must(current.get('schema') == 'R25_AI_CURRENT_V1' and current.get('release') == ref,
          'illustration_successor_ai_current')
     tx = digest_value(active.get('transaction_id'), 32)
@@ -970,8 +984,9 @@ def verify_assistant_rollout_successor_ai(value, approval, folder, *, for_start)
     journal = private_record(path / 'journal.json', proof['ai_journal_sha256'])
     snapshot = private_record(path / 'snapshot.json', proof['ai_snapshot_sha256'])
     snapshot_core = approval['current_release']
+    parent = None
     if 'ai_snapshot_core' in proof:
-        load_assistant_rollout_successor_parent(approval)
+        parent, _ = load_assistant_rollout_successor_parent(approval)
         snapshot_core = proof['ai_snapshot_core']
     must(journal.get('schema') == 'R25_AI_TRANSACTION_V1' and journal.get('phase') == 'COMMITTED' and
          snapshot.get('schema') == 'R25_AI_SNAPSHOT_V1' and journal.get('candidate') == snapshot.get('candidate') == ref and
@@ -987,12 +1002,112 @@ def verify_assistant_rollout_successor_ai(value, approval, folder, *, for_start)
               owner=tuple(value['installation']['private_owner']), expected=followup['ai_configuration_sha256'])
     record = private_record(_rollout_record_path(ref) / 'record.json', digest_value(ref['record_sha256']))
     files = _rollout_ai_inventory(record, ref, ai_policy, policy_sha)
+    if parent is not None and ref != parent['current_ai_release']:
+        module = assistant_rollout_binding_module(approval)
+        previous_approval = parent['successor']['critic_candidate']
+        approved_ref, _ = _rollout_ai_candidate(module, previous_approval, ai_policy, policy_sha)
+        must(ref == approved_ref and snapshot.get('current') == parent['current_ai_release'] and
+             snapshot.get('changed_roles') == ['critic'], 'illustration_critic_inherited_provenance')
+    return current, active, journal, ai_policy, files
+
+
+def verify_assistant_rollout_successor_ai(value, approval, folder, *, for_start):
+    current, _, _, ai_policy, files = successor_ai_baseline(value, approval, folder)
     _verify_rollout_live_ai({name: (item,) for name, item in files.items()}, tuple(ai_policy['source_owner']))
     if for_start:
         selected = verify_assistant_rollout_core(value, approval, folder, preserve_only=True)
         must(selected is not None, 'illustration_successor_core_in_flight')
         verify_assistant_rollout_successor_web(value, approval, _successor_core_committed_at(selected, approval))
-    return ref
+    return current['release']
+
+
+def verify_critic_successor(value, approval, folder, *, candidate, for_start):
+    before, before_active, journal, ai_policy, old_files = successor_ai_baseline(
+        value, approval, folder, retained=True)
+    store = ROOT / 'runtime/ai-publications'
+    current = private_record(store / 'CURRENT.json')
+    active = private_record(store / 'ACTIVE.json')
+    proof = approval['successor']['critic_candidate']
+    module = assistant_rollout_binding_module(approval)
+    new_ref = snapshot = snapshot_sha = core_after = None
+    new_files = old_files
+    if candidate is not None or active != before_active:
+        policy_sha = value['upgrade']['core_followup']['ai_policy_sha256']
+        new_ref, new_files = _rollout_ai_candidate(module, proof, ai_policy, policy_sha)
+        changed = [path for path in old_files if old_files[path] != new_files[path]]
+        must(changed and all(path.startswith('critic-service/app/') for path in changed),
+             'illustration_critic_source_only')
+    if active != before_active:
+        tx = digest_value(active.get('transaction_id'), 32)
+        path = store / 'transactions' / tx
+        journal = private_record(path / 'journal.json')
+        snapshot_sha = digest_value(journal.get('snapshot_sha256'))
+        snapshot = private_record(path / 'snapshot.json', snapshot_sha)
+        core_after = snapshot.get('core')
+        core = value['upgrade']['candidate']
+        must(isinstance(core_after, dict) and
+             all(core_after.get(key) == core[key] for key in ('commit_sha', 'artifact_sha256')) and
+             snapshot.get('source_owner') == ai_policy['source_owner'] and
+             snapshot.get('files') == {name: {'before': old_files[name], 'after': new_files[name]} for name in old_files},
+             'illustration_critic_snapshot_binding')
+    live_core = None
+    web_approved = False
+    phase = journal.get('phase')
+    if candidate is not None or for_start or (active != before_active and phase != 'RESTORED'):
+        live_core = verify_assistant_rollout_core(value, approval, folder, preserve_only=True)
+        must(live_core is not None, 'illustration_successor_core_in_flight')
+        core_at = _successor_core_committed_at(live_core, approval)
+        needs_approved_web = candidate is not None or (
+            for_start and active != before_active and phase in module.CANDIDATE_PHASES)
+        if needs_approved_web:
+            must(core_at is not None and frontend_digests() != approval['frontend'],
+                 'illustration_critic_committed_core_and_web_required')
+        if needs_approved_web or for_start:
+            web_approved = verify_assistant_rollout_successor_web(value, approval, core_at) is True
+        if candidate is not None:
+            must(candidate == new_ref and web_approved and (active == before_active or phase == 'RESTORED'),
+                 'illustration_critic_candidate_selection')
+    try:
+        selected = module.select_ai_reference(
+            before_current=before, before_active=before_active, candidate=new_ref,
+            core_before=approval['current_release'], core_after=core_after, core_current=live_core,
+            current=current, active=active, journal=journal, snapshot=snapshot, snapshot_sha256=snapshot_sha,
+            for_start=for_start, web_approved=web_approved,
+        )
+    except module.BindingRefused as error:
+        raise Refused(str(error)) from None
+    allowed = {name: ((old_files[name], new_files[name]) if selected is None else
+                      ((new_files if selected == new_ref else old_files)[name],)) for name in old_files}
+    _verify_rollout_live_ai(allowed, tuple(ai_policy['source_owner']))
+    return selected
+
+
+def require_critic_successor_transaction(value, tx):
+    approval, folder, phase = load_assistant_rollout_approval(value)
+    must(phase == 'INSTALLED' and 'critic_candidate' in approval['successor'],
+         'illustration_successor_ai_is_frozen')
+    active = private_record(ROOT / 'runtime/ai-publications/ACTIVE.json')
+    before = private_record(folder / 'before/ILLUSTRATION_AI_ACTIVE.json',
+                            approval['assistant_rollout']['ai_active_sha256'])
+    must(active != before and active.get('transaction_id') == tx, 'illustration_critic_transaction_not_approved')
+    verify_critic_successor(value, approval, folder, candidate=None, for_start=False)
+
+
+def require_critic_restored_before_core_rollback(value):
+    if not is_assistant_rollout_successor(value):
+        return
+    approval, folder, _ = load_assistant_rollout_approval(value)
+    if 'critic_candidate' not in approval['successor']:
+        return
+    store = ROOT / 'runtime/ai-publications'
+    before = private_record(folder / 'before/ILLUSTRATION_AI_ACTIVE.json',
+                            approval['assistant_rollout']['ai_active_sha256'])
+    active = private_record(store / 'ACTIVE.json')
+    if active != before:
+        tx = digest_value(active.get('transaction_id'), 32)
+        journal = private_record(store / 'transactions' / tx / 'journal.json')
+        must(journal.get('phase') == 'RESTORED', 'illustration_restore_critic_before_core_rollback')
+        verify_critic_successor(value, approval, folder, candidate=None, for_start=False)
 
 
 def _successor_core_committed_at(selected, approval):

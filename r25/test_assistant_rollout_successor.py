@@ -1,4 +1,5 @@
 from copy import deepcopy
+from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
 import tempfile
@@ -8,6 +9,7 @@ from unittest.mock import patch
 import core_release_guard as guard
 import assistant_release as ar
 import assistant_rollout_controller as controller
+import assistant_rollout_binding as binding
 
 
 class SuccessorPolicyTests(unittest.TestCase):
@@ -211,6 +213,17 @@ class SuccessorParentTests(unittest.TestCase):
         self.assertEqual(folder.name, self.prior_id)
         self.assertEqual(self.plan['successor']['ai_snapshot_core'], parent['current_release'])
 
+    def test_next_core_accepts_only_the_reviewed_committed_critic_identity(self):
+        self.parent['successor']['candidate'] = self.plan['current_release']
+        new_ai = {'commit_sha': 'e'*40, 'source_tree_sha256': 'f'*64, 'record_sha256': 'a'*64}
+        self.parent['successor']['critic_candidate'] = new_ai
+        self.plan['current_ai_release'] = new_ai
+        self.plan['successor']['ai_snapshot_core'] = self.plan['current_release']
+        self.assertEqual(guard.load_assistant_rollout_successor_parent(self.plan, read=self.read)[0], self.parent)
+        self.plan['current_ai_release'] = dict(new_ai, commit_sha='d'*40)
+        with self.assertRaisesRegex(guard.Refused, 'illustration_successor_critic_parent'):
+            guard.load_assistant_rollout_successor_parent(self.plan, read=self.read)
+
     def test_live_ai_verifier_keeps_the_snapshot_bound_to_the_original_core(self):
         tx = '1' * 32
         documents = {
@@ -314,6 +327,91 @@ class SuccessorParentTests(unittest.TestCase):
         self.parent['successor']['ai_snapshot_core'] = self.original_core
         with self.assertRaisesRegex(guard.Refused, 'illustration_successor_controller_parent'):
             guard.load_assistant_rollout_successor_parent(self.plan, read=self.read)
+
+
+class CriticTransitionTests(unittest.TestCase):
+    def setUp(self):
+        self.old = dict(commit_sha='a'*40, source_tree_sha256='a'*64, record_sha256='b'*64)
+        self.new = dict(commit_sha='b'*40, source_tree_sha256='b'*64, record_sha256='c'*64)
+        old_core = dict(commit_sha='c'*40, artifact_sha256='c'*64, accepted_record_sha256='d'*64)
+        self.core = dict(commit_sha='d'*40, artifact_sha256='d'*64, accepted_record_sha256='e'*64)
+        self.before = dict(schema='R25_AI_CURRENT_V1', release=self.old, previous=None, transaction_id='1'*32)
+        self.before_active = dict(schema='R25_AI_ACTIVE_V1', transaction_id='1'*32)
+        self.name = 'critic-service/app/assistant/execution.py'
+        self.old_files = {self.name: {'sha256': '1'*64, 'bytes': 64}}
+        self.new_files = {self.name: {'sha256': '2'*64, 'bytes': 64}}
+        self.value = {'upgrade': {'candidate': self.core, 'core_followup': {'ai_policy_sha256': 'f'*64}}}
+        self.approval = {'current_release': old_core, 'frontend': {'before': True},
+                         'successor': {'critic_candidate': self.new}}
+        self.docs = {'CURRENT.json': self.before, 'ACTIVE.json': self.before_active}
+        before_journal = dict(schema='R25_AI_TRANSACTION_V1', transaction_id='1'*32, phase='COMMITTED',
+                              candidate=self.old)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        for name, result in {
+            'successor_ai_baseline': (self.before, self.before_active, before_journal,
+                                      {'source_owner': [1, 1]}, self.old_files),
+            'assistant_rollout_binding_module': binding,
+            '_rollout_ai_candidate': (self.new, self.new_files),
+            'verify_assistant_rollout_core': self.core,
+            '_successor_core_committed_at': 1,
+            'verify_assistant_rollout_successor_web': True,
+            'frontend_digests': {'after': True},
+            '_verify_rollout_live_ai': None,
+        }.items():
+            setattr(self, name, stack.enter_context(patch.object(guard, name, return_value=result)))
+        stack.enter_context(patch.object(guard, 'private_record', side_effect=lambda path, *args: self.docs[path.name]))
+
+    def verify(self, *, candidate=None, for_start=True):
+        return guard.verify_critic_successor(self.value, self.approval, Path('/test'), candidate=candidate,
+                                             for_start=for_start)
+
+    def test_candidate_requires_reviewed_identity_and_web_receipt(self):
+        self.assertEqual(self.verify(candidate=self.new), self.old)
+        with self.assertRaisesRegex(guard.Refused, 'illustration_critic_candidate_selection'):
+            self.verify(candidate=dict(self.new, commit_sha='e'*40))
+        self.frontend_digests.return_value = self.approval['frontend']
+        with self.assertRaisesRegex(guard.Refused, 'illustration_critic_committed_core_and_web_required'):
+            self.verify(candidate=self.new)
+
+    def test_selects_candidate_after_install_and_previous_version_for_recovery(self):
+        tx = '2'*32
+        self.docs['ACTIVE.json'] = dict(schema='R25_AI_ACTIVE_V1', transaction_id=tx)
+        self.docs['journal.json'] = dict(schema='R25_AI_TRANSACTION_V1', transaction_id=tx, phase='START_INTENT',
+                                         current=self.old, candidate=self.new, snapshot_sha256='a'*64)
+        self.docs['snapshot.json'] = dict(schema='R25_AI_SNAPSHOT_V1', transaction_id=tx, current=self.old,
+                                          candidate=self.new, before_current=self.before, core=self.core,
+                                          changed_roles=['critic'], created_directories=[], source_owner=[1, 1],
+                                          files={self.name: {'before': self.old_files[self.name],
+                                                             'after': self.new_files[self.name]}})
+        self.assertEqual(self.verify(), self.new)
+        self.docs['journal.json']['phase'] = 'RECOVERY_REQUIRED'
+        self.assertIsNone(self.verify(for_start=False))
+        with self.assertRaisesRegex(guard.Refused, 'rollout_ai_recovery_required'):
+            self.verify()
+        self.docs['journal.json']['phase'] = 'RESTORE_START_INTENT'
+        self.assertEqual(self.verify(), self.old)
+        self.docs['journal.json']['phase'] = 'RESTORED'
+        self.assertEqual(self.verify(for_start=False), self.old)
+        self.docs['snapshot.json']['changed_roles'] = ['critic', 'guide']
+        with self.assertRaisesRegex(guard.Refused, 'rollout_ai_snapshot_identity'):
+            self.verify(for_start=False)
+
+    def test_core_rollback_refuses_a_critic_that_has_not_been_restored(self):
+        value = {'upgrade': {'core_followup': {'schema': guard.ASSISTANT_ILLUSTRATION_SUCCESSOR_SCHEMA}}}
+        approval = dict(self.approval, assistant_rollout={'ai_active_sha256': 'e'*64})
+        self.docs['ILLUSTRATION_AI_ACTIVE.json'] = self.before_active
+        self.docs['ACTIVE.json'] = dict(schema='R25_AI_ACTIVE_V1', transaction_id='2'*32)
+        self.docs['journal.json'] = {'phase': 'COMMITTED'}
+        with patch.object(guard, 'load_assistant_rollout_approval',
+                          return_value=(approval, Path('/test'), 'INSTALLED')), \
+                patch.object(guard, 'verify_critic_successor') as verify:
+            with self.assertRaisesRegex(guard.Refused, 'illustration_restore_critic_before_core_rollback'):
+                guard.require_critic_restored_before_core_rollback(value)
+            verify.assert_not_called()
+            self.docs['journal.json']['phase'] = 'RESTORED'
+            guard.require_critic_restored_before_core_rollback(value)
+            verify.assert_called_once_with(value, approval, Path('/test'), candidate=None, for_start=False)
 
 
 class RolloutControllerRefreshTests(unittest.TestCase):

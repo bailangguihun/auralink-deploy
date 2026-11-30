@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+from contextlib import nullcontext
 from dataclasses import asdict
 import hashlib
 import io
@@ -337,7 +338,7 @@ def successor_commit_evidence(rt, pointers):
     return evidence
 
 
-def inspect_critic_successor(rt, request_sha256):
+def inspect_critic_successor(rt, request_sha256, *, lease_held=False):
     """Verify a source-only candidate and capture the live approval inputs."""
     request_sha256 = guard.digest_value(request_sha256)
     request = rt.read(guard.STORE/'assistant-critic-preflight-requests'/request_sha256/'request.json',
@@ -349,7 +350,9 @@ def inspect_critic_successor(rt, request_sha256):
     guard.must(type(candidate) is dict and candidate.keys() ==
                {'commit', 'run_id', 'run_attempt', 'manifest_sha256', 'archive_sha256'},
                'illustration_critic_preflight_candidate')
-    with upgrade_lease(rt):
+    if lease_held:
+        rt.require_lease()
+    with (nullcontext() if lease_held else upgrade_lease(rt)):
         rt.require_terminal_component_transactions()
         value = guard.policy()
         guard.must(guard.is_assistant_rollout_successor(value), 'illustration_critic_preflight_policy')
@@ -430,7 +433,8 @@ def prepare_successor(rt, request_sha256):
     request = rt.read(inputs/'request.json', request_sha256)
     fields = {'schema', 'deploy', 'vmm', 'community', 'core', 'web', 'review_evidence_sha256'}
     optional = {'migration_target': 'V019', 'retrieval_profile': 'tavily-v1'}
-    guard.must(request['schema'] == SUCCESSOR_REQUEST and fields <= request.keys() <= fields | optional.keys()
+    critic_key = 'critic_preflight_request_sha256'
+    guard.must(request['schema'] == SUCCESSOR_REQUEST and fields <= request.keys() <= fields | optional.keys() | {critic_key}
                and all(request[key] == optional[key] for key in request.keys() & optional.keys()),
                'illustration_successor_request')
     review = guard.read_file(inputs/'review.json', expected=request['review_evidence_sha256'])
@@ -465,8 +469,17 @@ def prepare_successor(rt, request_sha256):
             )
         if 'retrieval_profile' in request:
             evidence['tavily'] = tavily_successor_configuration(rt, old, evidence, bundle, files)
+        if critic_key in request:
+            preflight = inspect_critic_successor(rt, request[critic_key], lease_held=True)
+            ai = preflight['candidate']
+            evidence['critic_candidate'] = {
+                'commit_sha': ai['commit'], 'github_run_id': ai['run_id'], 'github_run_attempt': ai['run_attempt'],
+                'source_tree_sha256': ai['source_tree_sha256'], 'candidate_manifest_sha256': ai['manifest_sha256'],
+                'archive_sha256': ai['archive_sha256'], 'policy_sha256': preflight['ai_policy_sha256'],
+            }
         if repeated:
-            evidence['ai_snapshot_core'] = parent['successor'].get('ai_snapshot_core', parent['current_release'])
+            evidence['ai_snapshot_core'] = (asdict(current) if critic != parent['current_ai_release'] else
+                                            parent['successor'].get('ai_snapshot_core', parent['current_release']))
         controller.validate_successor(evidence)
         frontend = guard.frontend_digests()
         controller.verify_successor_web_preimage(frontend, evidence['web'])
