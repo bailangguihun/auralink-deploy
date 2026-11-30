@@ -6,6 +6,8 @@ import unittest
 from unittest.mock import patch
 
 import core_release_guard as guard
+import assistant_release as ar
+import assistant_rollout_controller as controller
 
 
 class SuccessorPolicyTests(unittest.TestCase):
@@ -72,6 +74,30 @@ class SuccessorPolicyTests(unittest.TestCase):
         self.assertEqual(value['upgrade']['assistant']['compatible_recovery_jar_sha256'], self.candidate['artifact_sha256'])
         self.assertEqual(value['upgrade']['core_followup']['predecessor_policy_sha256'], '8'*64)
         self.assertEqual(value['upgrade']['assistant']['artifacts']['ai'], prior['upgrade']['assistant']['artifacts']['ai'])
+
+    def test_catalog_admin_plan_binds_the_migration_suffix_without_replacing_the_prefix(self):
+        from assistant_rollout_prepare import catalog_admin_migrations
+
+        original = [{'version':name[:4], 'name':name, 'sha256':digest, 'path':'/retained/'+name}
+                    for name,digest in [*ar.MIGRATION_SHA256.items(), ar.STUDIO_MIGRATION]]
+        self.old['upgrade']['assistant']['migrations'] = deepcopy(original)
+        self.old['runtime_modules']['assistant_release.py'] = '2'*64
+        self.plan['schema'] = controller.SUCCESSOR
+        self.plan['files']['assistant_release.py'] = {'after_sha256': '1'*64}
+        bound = catalog_admin_migrations(original, ar)
+        self.plan['successor']['migrations'] = bound
+
+        value = guard.render_assistant_rollout_successor_policy(self.old, self.plan)
+
+        self.assertEqual(value['upgrade']['assistant']['migrations'], bound)
+        self.assertEqual(self.old['upgrade']['assistant']['migrations'], original)
+        self.assertEqual(bound[:17], original)
+        self.assertEqual([entry['version'] for entry in bound[-2:]], ['V018', 'V019'])
+        self.assertIn('assistant_release.py', controller.files(self.plan))
+        self.assertEqual(value['runtime_modules']['assistant_release.py'], '1'*64)
+        with self.assertRaisesRegex(guard.Refused, 'catalog_admin_migration_prefix'):
+            self.plan['successor']['migrations'][0]['path'] = '/rebound/V001__catalog_contract.sql'
+            guard.render_assistant_rollout_successor_policy(self.old, self.plan)
 
     def test_rejects_wrong_predecessor_or_repackaging(self):
         value = guard.render_assistant_rollout_successor_policy(self.old, self.plan)

@@ -750,7 +750,13 @@ def acceptance_queries(policy):
 def readonly_query(policy, sql, lease_fd):
     validate_policy(policy)
     pg = policy['installation']['postgres']
-    must(type(sql) is str and sql in ({RETENTION_SQL, *acceptance_queries(policy)} | ({ASSISTANT_LEDGER_SQL,ASSISTANT_IDLE_SQL} if policy['upgrade']['capability']=='assistant-v1' else set())), 'business_readonly_sql_contract')
+    permitted = {RETENTION_SQL, *acceptance_queries(policy)}
+    upgrade = policy['upgrade']
+    if upgrade['capability'] == 'assistant-v1':
+        permitted.update((ASSISTANT_LEDGER_SQL, ASSISTANT_IDLE_SQL))
+        if type(sql) is str and sql not in permitted and catalog_admin_successor(upgrade):
+            permitted.update(assistant_module(policy).MIGRATION_OBJECT_QUERIES)
+    must(type(sql) is str and sql in permitted, 'business_readonly_sql_contract')
     must(type(lease_fd) is int and lease_fd >= 0, 'business_lease_required')
     # Credential owner comes from the approved native installation and actual
     # account database, never from the credential file's current stat alone.
@@ -802,7 +808,12 @@ def readonly_query(policy, sql, lease_fd):
     return result.stdout.strip()
 
 
-def verify_compatibility(policy, query):
+def catalog_admin_successor(upgrade):
+    return (upgrade.get('core_followup', {}).get('schema') == ASSISTANT_ILLUSTRATION_SUCCESSOR_SCHEMA
+            and len(upgrade['assistant']['migrations']) == 19)
+
+
+def verify_compatibility(policy, query, *, require_committed_schema=False):
     up = validate_policy(policy)['upgrade']
     contract = up['compatibility']
     manifest = strict_json(read_bound(contract['retention_manifest_path'], expected=contract['retention_manifest_sha256'],
@@ -830,7 +841,11 @@ def verify_compatibility(policy, query):
         entries=up['assistant']['migrations']; helper.migration_inventory(entries)
         must(len(ledger) in helper.schema_prefixes(entries) and ledger==[{'version':x['version'],'sha256':x['sha256']} for x in entries[:len(ledger)]],'assistant_live_schema_binding')
         if up.get('core_followup', {}).get('schema') in (ASSISTANT_ILLUSTRATION_CORE_SCHEMA, ASSISTANT_ILLUSTRATION_SUCCESSOR_SCHEMA):
-            must(len(ledger) == len(entries), 'illustration_core_requires_committed_schema')
+            catalog_admin_transition = catalog_admin_successor(up)
+            if not catalog_admin_transition or require_committed_schema:
+                must(len(ledger) == len(entries), 'illustration_core_requires_committed_schema')
+            if catalog_admin_transition:
+                helper.inspect_migration_objects(query, len(ledger), len(entries))
         must(current['versions']==[x['version'] for x in ledger],'assistant_schema_observation')
     comparison=('database','port','major','tables') if up['capability']=='assistant-v1' else ('database','port','major','versions','tables')
     must(all(current[key] == manifest[key] for key in comparison),
