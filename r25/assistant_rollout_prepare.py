@@ -15,6 +15,7 @@ import sys
 import zipfile
 
 import ai_publish
+import ai_release_candidate
 import assistant_backup
 import assistant_rollout_controller as controller
 import core_release_guard as guard
@@ -29,6 +30,7 @@ from upgrade_core_controller import ControlUpgradeRuntime, immutable_copy, upgra
 REQUEST = 'R25_ASSISTANT_ILLUSTRATION_CORE_PUBLICATION_REQUEST_V1'
 SUCCESSOR_REQUEST = 'R25_ASSISTANT_ILLUSTRATION_CORE_SUCCESSOR_REQUEST_V1'
 REFRESH_REQUEST = 'R25_ILLUSTRATION_CONTROLLER_REFRESH_REQUEST_V1'
+CRITIC_PREFLIGHT_REQUEST = 'R25_ILLUSTRATION_CRITIC_PREFLIGHT_REQUEST_V1'
 REFRESH_TARGETS = ('core_release_guard.py', 'vmm_controller.py', 'guard', 'handoff')
 REF_FIELDS = ('repository', 'ref', 'commit', 'run_id', 'run_attempt')
 CONTROLLER_FILES = {
@@ -333,6 +335,63 @@ def successor_commit_evidence(rt, pointers):
         if component == 'ai':
             evidence['ai_snapshot_sha256'] = guard.digest_value(journal['snapshot_sha256'])
     return evidence
+
+
+def inspect_critic_successor(rt, request_sha256):
+    """Verify a source-only candidate and capture the live approval inputs."""
+    request_sha256 = guard.digest_value(request_sha256)
+    request = rt.read(guard.STORE/'assistant-critic-preflight-requests'/request_sha256/'request.json',
+                      request_sha256)
+    guard.must(type(request) is dict and request.keys() == {'schema', 'candidate'}
+               and request['schema'] == CRITIC_PREFLIGHT_REQUEST,
+               'illustration_critic_preflight_request')
+    candidate = request['candidate']
+    guard.must(type(candidate) is dict and candidate.keys() ==
+               {'commit', 'run_id', 'run_attempt', 'manifest_sha256', 'archive_sha256'},
+               'illustration_critic_preflight_candidate')
+    with upgrade_lease(rt):
+        rt.require_terminal_component_transactions()
+        value = guard.policy()
+        guard.must(guard.is_assistant_rollout_successor(value), 'illustration_critic_preflight_policy')
+        approval, folder, phase = guard.load_assistant_rollout_approval(value)
+        guard.must(phase == 'INSTALLED', 'illustration_critic_preflight_controller')
+        current_core = rt.current()
+        rt.verify_current(current_core)
+        current_ai = guard.verify_assistant_rollout_ai(value)
+        historical = value['upgrade']['core_followup']
+        ai_policy_sha = historical['ai_policy_sha256']
+        ai_policy = guard.private_record(guard.ROOT/'runtime/ai-publications/POLICY.json', ai_policy_sha)
+        record = guard.private_record(guard._rollout_record_path(current_ai)/'record.json',
+                                      current_ai['record_sha256'])
+        old_files = guard._rollout_ai_inventory(record, current_ai, ai_policy, ai_policy_sha)
+        incoming = ai_publish.incoming_path(candidate['commit'], candidate['run_id'], candidate['run_attempt'])
+        manifest = rt.read(incoming/ai_release_candidate.MANIFEST, guard.digest_value(candidate['manifest_sha256']))
+        archive = guard.read_file(incoming/ai_release_candidate.ARCHIVE,
+                                  expected=guard.digest_value(candidate['archive_sha256']),
+                                  limit=ai_release_candidate.MAX_ARCHIVE)
+        ai_release_candidate.verify(manifest, archive, candidate['commit'], candidate['run_id'], candidate['run_attempt'])
+        guard.must(manifest['schema'] == ai_release_candidate.ASSISTANT_SCHEMA and
+                   manifest['dependency_sha256'] == ai_policy['dependency_sha256'],
+                   'illustration_critic_preflight_dependencies')
+        new_files = {item['path']: item for item in manifest['files']}
+        guard.must(old_files.keys() == new_files.keys(), 'illustration_critic_preflight_inventory')
+        changed = sorted(name for name in old_files if old_files[name] != new_files[name])
+        guard.must(candidate['commit'] != current_ai['commit_sha'] and changed and
+                   all(name.startswith('critic-service/app/') for name in changed),
+                   'illustration_critic_preflight_source_only')
+        pointers = controller._pointer_paths()
+        return {
+            'outcome': 'CRITIC_SUCCESSOR_PREFLIGHT_VERIFIED_NOT_APPROVED',
+            'request_sha256': request_sha256,
+            'controller_approval_sha256': folder.name,
+            'core_policy_sha256': approval['operational']['policy']['after_sha256'],
+            'current_core': asdict(current_core), 'current_ai': current_ai,
+            'ai_policy_sha256': ai_policy_sha, 'ai_configuration_sha256': historical['ai_configuration_sha256'],
+            'pointer_sha256': {key: rt.identity(path)['sha256'] for key, path in pointers.items()},
+            'frontend': guard.frontend_digests(),
+            'candidate': {**candidate, 'source_tree_sha256': manifest['source_tree_sha256']},
+            'changed_paths': changed,
+        }
 
 
 def catalog_admin_migrations(previous, release):
@@ -678,16 +737,16 @@ def apply_refresh(rt, ident, *, recover):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('prepare', 'prepare-successor', 'install', 'recover',
-                                           'prepare-refresh', 'install-refresh', 'recover-refresh'))
+    requests = {'prepare': prepare, 'prepare-successor': prepare_successor,
+                'prepare-refresh': prepare_refresh, 'inspect-critic-successor': inspect_critic_successor}
+    parser.add_argument('action', choices=(*requests, 'install', 'recover', 'install-refresh', 'recover-refresh'))
     parser.add_argument('--request-sha256')
     parser.add_argument('--approval-sha256')
     args = parser.parse_args(argv)
     rt = ControlUpgradeRuntime()
     try:
-        if args.action in {'prepare', 'prepare-successor', 'prepare-refresh'} and args.request_sha256 and not args.approval_sha256:
-            operation = {'prepare': prepare, 'prepare-successor': prepare_successor, 'prepare-refresh': prepare_refresh}[args.action]
-            result = operation(rt, args.request_sha256)
+        if args.action in requests and args.request_sha256 and not args.approval_sha256:
+            result = requests[args.action](rt, args.request_sha256)
         elif args.action in {'install-refresh', 'recover-refresh'} and not args.request_sha256 and args.approval_sha256:
             result = apply_refresh(rt, args.approval_sha256, recover=args.action == 'recover-refresh')
         elif args.action in {'install', 'recover'} and not args.request_sha256 and args.approval_sha256:
