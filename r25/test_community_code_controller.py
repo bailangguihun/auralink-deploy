@@ -248,14 +248,55 @@ def verify_assistant_rollout_core(value, approval, folder, *, preserve_only=Fals
             with self.assertRaisesRegex(v.Refused,'reference_target_drift:core_publish.py'):
                 v.verify_code_controller(self.rt,self.plan,self.folder,'after',runtime=True,
                                          historical=historical,read_archived_jar=core_guard.read_file)
-            history = v.assistant_rollout_successor_history(
-                self.rt,successor,successor_folder,parent,parent_folder)
+            ancestry = [(successor, successor_folder), (parent, parent_folder)]
+            history = v.assistant_rollout_successor_history(self.rt, ancestry)
             v.verify_code_controller(self.rt,self.plan,self.folder,'after',runtime=True,
                                      historical=history,read_archived_jar=core_guard.read_file)
             self.assertEqual(publisher.read_bytes(),b'# Reviewed successor publisher\n')
             self.put(archived,b'changed history')
             with self.assertRaisesRegex(v.Refused,'file_digest'):
-                v.assistant_rollout_successor_history(self.rt,successor,successor_folder,parent,parent_folder)
+                v.assistant_rollout_successor_history(self.rt, ancestry)
+
+    def test_v019_successor_verifies_reference_against_the_saved_migration_validator(self):
+        _, _, original, original_folder, _ = self.install_historical_overlay()
+        targets = v.publication_targets(self.rt)
+        first_folder = original_folder.parent / ('d'*64)
+        latest_folder = original_folder.parent / ('e'*64)
+        predecessor = targets['core_publish.py'][0]
+        old_publisher = predecessor.read_bytes()
+        new_publisher = b'# Reviewed successor publisher\n'
+        self.put(first_folder/'before/core_publish.py', old_publisher)
+        self.put(predecessor, new_publisher)
+        first = {'files': {'core_publish.py': {'before_sha256': v.sha(old_publisher),
+                                               'after_sha256': v.sha(new_publisher)}}}
+        validator = targets['assistant_release.py'][0]
+        old_validator = validator.read_bytes()
+        new_validator = b'# Reviewed V019 migration validator\n'
+        archive = latest_folder/'before/assistant_release.py'
+        self.put(archive, old_validator)
+        self.put(validator, new_validator)
+        latest = {
+            'files': {'assistant_release.py': {'before_sha256': v.sha(old_validator),
+                                              'after_sha256': v.sha(new_validator)}},
+            'successor': {'migrations': [{'version': f'V{version:03d}'} for version in range(1, 20)]},
+        }
+        ancestry = [(latest, latest_folder), (first, first_folder), (original, original_folder)]
+        with self.rt.lease():
+            history = v.assistant_rollout_successor_history(self.rt, ancestry[1:])
+            with self.assertRaisesRegex(v.Refused, 'reference_target_drift:assistant_release.py'):
+                v.verify_code_controller(self.rt, self.plan, self.folder, 'after', runtime=True,
+                                         historical=history, read_archived_jar=core_guard.read_file)
+            history = v.assistant_rollout_successor_history(self.rt, ancestry)
+            v.verify_code_controller(self.rt, self.plan, self.folder, 'after', runtime=True,
+                                     historical=history, read_archived_jar=core_guard.read_file)
+            self.assertEqual(validator.read_bytes(), new_validator)
+            self.put(archive, b'drift in archived validator')
+            with self.assertRaisesRegex(v.Refused, 'file_digest'):
+                v.assistant_rollout_successor_history(self.rt, ancestry)
+            self.put(archive, old_validator)
+            self.put(validator, b'drift in live validator')
+            with self.assertRaisesRegex(v.Refused, 'file_digest'):
+                v.assistant_rollout_successor_history(self.rt, ancestry)
 
     def test_rollout_rejects_drift_in_archived_core_or_old_code_plan(self):
         policy,handoff,_,folder,archive = self.install_historical_overlay()

@@ -3398,16 +3398,35 @@ def assistant_rollout_history(rt, approval, folder):
     return history
 
 
-def assistant_rollout_successor_history(rt, approval, folder, parent, parent_folder):
+def assistant_rollout_successor_history(rt, ancestry):
+    (approval, folder), (parent, parent_folder) = ancestry[-2:]
     history = assistant_rollout_history(rt, parent, parent_folder)
     # The first illustration controller did not replace the Core publisher.
     # Its exact successor preimage still belongs to the Reference proof.
-    target, _, _ = publication_targets(rt)['core_publish.py']
+    targets = publication_targets(rt)
+    target, _, _ = targets['core_publish.py']
     archived = folder/'before/core_publish.py'
     wanted = digest(approval['files']['core_publish.py']['before_sha256'])
     must(target not in history, 'illustration_successor_publisher_history_overlap')
     read(archived, rt.private, expected=wanted)
     history[target] = (archived, rt.private, wanted)
+    # The V019 successor replaces the migration validator. The earlier
+    # Reference proof still needs the exact preimage saved at that transition.
+    name = 'assistant_release.py'
+    target, owner, mode = targets[name]
+    for successor, successor_folder in ancestry[:-1]:
+        entry = successor['files'].get(name)
+        migrations = successor.get('successor', {}).get('migrations')
+        if entry is None and migrations is None:
+            continue
+        must(type(entry) is dict and set(entry) == {'before_sha256','after_sha256'} and
+             type(migrations) is list and len(migrations) == 19 and migrations[-1]['version'] == 'V019' and
+             target not in history, 'illustration_successor_migration_history_binding')
+        archived = successor_folder/'before'/name
+        wanted = digest(entry['before_sha256'])
+        read(archived, rt.private, expected=wanted)
+        read(target, owner, mode, expected=digest(entry['after_sha256']))
+        history[target] = (archived, rt.private, wanted)
     return history
 
 
@@ -3457,10 +3476,9 @@ def applied_assistant_rollout(rt,value,handoff,controller):
             return json_read(path, rt.private, expected)
 
         ancestry = [(approval, folder), *guard.load_assistant_rollout_ancestry(approval, read=read_parent)]
-        # The Community proof predates the initial rollout. The Core publisher
-        # preimage was archived by its first successor.
-        (first_successor, first_folder), (original, original_folder) = ancestry[-2:]
-        history = assistant_rollout_successor_history(rt, first_successor, first_folder, original, original_folder)
+        # The Community proof predates the initial rollout and uses the
+        # preimages archived by the specific successor that changed each file.
+        history = assistant_rollout_successor_history(rt, ancestry)
     else:
         history = assistant_rollout_history(rt, approval, folder)
     verify_code_controller(rt,code,code_folder,'after',runtime=True,historical=history,
