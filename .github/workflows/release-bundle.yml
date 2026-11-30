@@ -101,18 +101,23 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bailangguihun/auralink-core-api
-          ref: 130493f4b91c3a7cf3dedb43ec1260c01ddac91e
+          ref: 5b8d35f9e7fe597928b1279b6b6837a82ff0c89a
           path: .studio-core-fixture
           persist-credentials: false
 
       - name: Verify actual V017 migration and lost-reply recovery
         run: python -B scripts/rehearse-studio-migration.py --pg-bin /usr/lib/postgresql/16/bin --core-source .studio-core-fixture --fixture "$RUNNER_TEMP/studio-migration"
 
+      - name: Verify atomic V017 to V019 migration and lost-reply recovery
+        run: python -B scripts/rehearse-studio-migration.py --target V019 --pg-bin /usr/lib/postgresql/16/bin --core-source .studio-core-fixture --fixture "$RUNNER_TEMP/catalog-admin-migration"
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: studio-migration-result
-          path: ${{ runner.temp }}/studio-migration/RESULT.json
+          path: |
+            ${{ runner.temp }}/studio-migration/RESULT.json
+            ${{ runner.temp }}/catalog-admin-migration/RESULT.json
           if-no-files-found: error
 
       - uses: actions/checkout@v4

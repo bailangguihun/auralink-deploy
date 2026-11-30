@@ -33,7 +33,7 @@ class AssistantGuards(unittest.TestCase):
         self.assertEqual(ar.MIGRATION_SHA256['V015__assistant_execution.sql'],'f4f53364d20a6e62c97de9978755944e238dd24600f7da0904b822bea4ba9685')
 
     def test_v018_requires_pinned_bytes_and_matching_physical_constraint(self):
-        migrations = [*ar.MIGRATION_SHA256.items(), *ar.MIGRATION_EXTENSIONS]
+        migrations = [*ar.MIGRATION_SHA256.items(), *ar.MIGRATION_EXTENSIONS[:2]]
         entries = [{'version':name[:4], 'name':name, 'sha256':digest, 'path':'/fixture/'+name}
                    for name, digest in migrations]
         ledger = [{key:entry[key] for key in ('version','sha256')} for entry in entries]
@@ -60,6 +60,66 @@ class AssistantGuards(unittest.TestCase):
                 ar.inspect_schema(Database(16,ar.ARTWORK_DOCUMENT_CONSTRAINT),entries)
             entries[-1]['sha256'] = 'f'*64
             with self.assertRaisesRegex(ar.Refused,'assistant_unreviewed_migration_bytes'):
+                ar.migration_inventory(entries)
+
+    def test_catalog_admin_accepts_v017_and_v018_prefixes_and_checks_physical_schema(self):
+        target = ('V019__catalog_admin.sql', 'cccee1bc3ed7336c2ee5be933a2c60d626afa4936aa82e9bd5959bd7f811c8a6')
+        migrations = [*ar.MIGRATION_SHA256.items(), *ar.MIGRATION_EXTENSIONS[:2], target]
+        entries = [{'version':name[:4], 'name':name, 'sha256':digest, 'path':'/fixture/'+name}
+                   for name, digest in migrations]
+        ledger = [{key:entry[key] for key in ('version','sha256')} for entry in entries]
+        studio = {
+            'columns': [{'type':'timestamp without time zone','nullable':'YES','default':None}],
+            'indexes': [{'definition':'CREATE INDEX idx_creations_visible_history ON public.creations USING btree (user_id, created_at DESC, public_id DESC) WHERE (history_deleted_at IS NULL)',
+                         'valid':True,'ready':True}],
+        }
+        tables = ['catalog_admin_audit', 'catalog_admin_imports', 'catalog_admin_mappings',
+                  'catalog_admin_import_files', 'catalog_admin_import_choices',
+                  'catalog_admin_publications', 'catalog_admin_published_rows']
+        indexes = [
+            ('catalog_admin_audit_actor_idx', 'catalog_admin_audit', 'actor_id'),
+            ('catalog_admin_imports_created_by_idx', 'catalog_admin_imports', 'created_by'),
+            ('catalog_admin_import_choices_file_idx', 'catalog_admin_import_choices', 'import_id, logical_path'),
+            ('catalog_admin_published_rows_receipt_idx', 'catalog_admin_published_rows', 'import_id, request_id'),
+        ]
+        relations = {
+            **{name: {'kind':'r','definition':None,'valid':None,'ready':None} for name in tables},
+            **{name: {'kind':'i','definition':f'CREATE INDEX {name} ON public.{table} USING btree ({columns})',
+                      'valid':True,'ready':True} for name,table,columns in indexes},
+        }
+
+        class Database:
+            def __init__(self, version, observed, citation=None):
+                self.version = version
+                self.observed = observed
+                self.citation = citation or (ar.WEB_CITATION_CONSTRAINT if version >= 18 else ar.ARTWORK_DOCUMENT_CONSTRAINT)
+
+            def ledger(self):
+                return ledger[:self.version]
+
+            def query(self, sql):
+                if sql == ar.WEB_CITATION_CONSTRAINT_SQL:
+                    return ar.json.dumps([self.citation])
+                if sql == ar.CATALOG_ADMIN_SCHEMA_SQL:
+                    return ar.json.dumps(self.observed)
+                return ar.json.dumps(studio)
+
+        with patch.object(ar, 'regular') as regular:
+            for version in (17, 18, 19):
+                observed = relations if version == 19 else {}
+                with self.subTest(version=version):
+                    self.assertEqual(len(ar.inspect_schema(Database(version, observed), entries)['versions']), version)
+            regular.assert_any_call('/fixture/'+target[0], target[1])
+            with self.assertRaisesRegex(ar.Refused, 'assistant_unsupported_schema'):
+                ar.inspect_schema(Database(16, {}), entries)
+            with self.assertRaisesRegex(ar.Refused, 'web_citation_physical_schema_conflict'):
+                ar.inspect_schema(Database(19, relations, ar.ARTWORK_DOCUMENT_CONSTRAINT), entries)
+            with self.assertRaisesRegex(ar.Refused, 'catalog_admin_physical_schema_conflict'):
+                ar.inspect_schema(Database(19, {key:value for key,value in relations.items() if key!=tables[0]}), entries)
+            with self.assertRaisesRegex(ar.Refused, 'catalog_admin_physical_schema_conflict'):
+                ar.inspect_schema(Database(18, relations), entries)
+            entries[-1]['sha256'] = 'f'*64
+            with self.assertRaisesRegex(ar.Refused, 'assistant_unreviewed_migration_bytes'):
                 ar.migration_inventory(entries)
 
     def test_private_namespace_permissions_and_foreign_files(self):

@@ -299,6 +299,34 @@ assert sys.modules['core_acceptance'].__class__ is object
             ledger = migrations
             self.assertEqual(business.verify_compatibility(value, query)['database_writes'], 0)
 
+    def test_catalog_admin_preflight_accepts_verified_prefix_but_launch_requires_v019(self):
+        from assistant_release import schema_prefixes
+
+        _, current = self.retention()
+        value = deepcopy(self.policy)
+        entries = [{'version': f'V{index:03d}', 'sha256': 'a' * 64} for index in range(1, 20)]
+        value['upgrade'].update(capability='assistant-v1', assistant={'migrations': entries},
+                                core_followup={'schema': business.ASSISTANT_ILLUSTRATION_SUCCESSOR_SCHEMA})
+        observed = []
+        helper = SimpleNamespace(migration_inventory=lambda entries: entries, schema_prefixes=schema_prefixes,
+                                 inspect_migration_objects=lambda _, installed, target: observed.append((installed, target)))
+
+        def query(sql):
+            if sql == business.ASSISTANT_LEDGER_SQL:
+                return json.dumps({'ledger': ledger})
+            self.assertEqual(sql, business.RETENTION_SQL)
+            return json.dumps(dict(current, versions=[entry['version'] for entry in ledger]))
+
+        with patch.object(business, 'validate_policy', return_value=value), \
+                patch.object(business, 'assistant_module', return_value=helper):
+            ledger = entries[:17]
+            self.assertEqual(business.verify_compatibility(value, query)['database_writes'], 0)
+            with self.assertRaisesRegex(business.Refused, 'illustration_core_requires_committed_schema'):
+                business.verify_compatibility(value, query, require_committed_schema=True)
+            ledger = entries
+            self.assertEqual(business.verify_compatibility(value, query, require_committed_schema=True)['database_writes'], 0)
+        self.assertEqual(observed, [(17, 19), (19, 19)])
+
     def test_retained_row_changes_unknown_schema_and_active_work_refuse(self):
         _, current = self.retention()
         for change in ('table', 'schema', 'work', 'database'):

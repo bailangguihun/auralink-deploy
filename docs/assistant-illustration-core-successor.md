@@ -16,8 +16,11 @@
 | `core` | 目标 Core 的 `commit`、`run_id`、`run_attempt`、`artifact_sha256`、`report_sha256`、`manifest_sha256` |
 | `web` | 已完成发布验证的候选回执使用的 `commit_sha`、`github_run_id`、`github_run_attempt`、`archive_sha256`、`build_id`、`selection_sha256`、`reference_sha256`、`receipt_stamp`、`receipt_sha256` |
 | `review_evidence_sha256` | 私有审核记录 `review.json` 的摘要 |
+| `migration_target` | 需要启用 Catalog Admin 迁移时设为 `V019`。从已绑定的 V017 或 V018 继续 |
 
 `receipt_stamp` 是旧 Web 至候选 Web 的已提交切换目录名后缀。准备阶段的线上选择必须是原 Web。候选回执、选择和引用文件均应留存。新 Core 提交后，使用同一 Web Actions 制品再次发布，以取得时间晚于 Core 提交的新回执。
+
+要升级至 V019，从目标 Core 的正式发布提交提取待迁移 SQL，存放在 Core 发布存储的 `catalog-admin-migrations/`。从 V017 升级需要 `V018__assistant_web_citations.sql` 和 `V019__catalog_admin.sql`，从 V018 升级只需后者。计划保留前序迁移条目并绑定新增 SQL 和校验器的摘要。Core 发布器在持有共享租约且已停止 Java 与监督器后，一次事务提交所有待迁移 SQL。启动新版 Core 前核验 V019 账本、引用类型约束及目录管理表和索引。恢复旧 Core 时保留已提交的数据库结构。
 
 ## 安装和验收
 

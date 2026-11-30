@@ -334,12 +334,25 @@ def successor_commit_evidence(rt, pointers):
     return evidence
 
 
+def catalog_admin_migrations(previous, release):
+    guard.must(len(previous) in (17, 18), 'catalog_admin_migration_prefix')
+    suffix = [
+        {'version': name[:4], 'name': name, 'sha256': digest,
+         'path': str(guard.STORE/'catalog-admin-migrations'/name)}
+        for name, digest in release.MIGRATION_EXTENSIONS[len(previous)-16:]
+    ]
+    return previous + suffix
+
+
 def prepare_successor(rt, request_sha256):
     request_sha256 = guard.digest_value(request_sha256)
     inputs = guard.STORE/'assistant-rollout-successor-requests'/request_sha256
     request = rt.read(inputs/'request.json', request_sha256)
-    guard.must(request.keys() == {'schema', 'deploy', 'vmm', 'community', 'core', 'web', 'review_evidence_sha256'} and
-               request['schema'] == SUCCESSOR_REQUEST, 'illustration_successor_request')
+    fields = {'schema', 'deploy', 'vmm', 'community', 'core', 'web', 'review_evidence_sha256'}
+    guard.must(request['schema'] == SUCCESSOR_REQUEST and (
+        request.keys() == fields or
+        (request.keys() == fields | {'migration_target'} and request['migration_target'] == 'V019')
+    ), 'illustration_successor_request')
     review = guard.read_file(inputs/'review.json', expected=request['review_evidence_sha256'])
     guard.strict_json(review)
     with upgrade_lease(rt):
@@ -364,6 +377,12 @@ def prepare_successor(rt, request_sha256):
         pointers = controller._pointer_paths()
         evidence = successor_commit_evidence(rt, pointers)
         evidence.update(candidate=candidate, web=request['web'])
+        if 'migration_target' in request:
+            release = guard.source_module(bundle/'assistant_release.py', 'catalog_admin_release',
+                                          files['assistant_release.py'])
+            evidence['migrations'] = release.migration_inventory(
+                catalog_admin_migrations(old['upgrade']['assistant']['migrations'], release)
+            )
         if repeated:
             evidence['ai_snapshot_core'] = parent['successor'].get('ai_snapshot_core', parent['current_release'])
         controller.validate_successor(evidence)
