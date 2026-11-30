@@ -5,7 +5,7 @@ import json
 import threading
 import unittest
 
-from assistant_acceptance import PATHS, verify_assistant_http
+from assistant_acceptance import PATHS, verify_assistant_http, verify_tavily_ai_capability
 from core_acceptance import request
 from core_release_guard import Refused
 
@@ -150,6 +150,13 @@ class AssistantAcceptanceTests(unittest.TestCase):
         registry['webSearch']['state'] = 'NOT_CONFIGURED'
         with self.assertRaisesRegex(Refused, 'tavily_not_ready'):
             self.verify(policy, replies)
+        _, auth, calls = self.adapters(replies)
+        config = policy['upgrade']['configuration']['assistant']
+        verify_tavily_ai_capability(config, get_authenticated=auth)
+        self.assertEqual(calls, [('authenticated', PATHS[2])])
+        registry['executionCapabilities']['citationTypes'] = ['PLATFORM_ARTWORK', 'RAGFLOW_DOCUMENT']
+        with self.assertRaisesRegex(Refused, 'tavily_ai_not_ready'):
+            verify_tavily_ai_capability(config, get_authenticated=auth)
 
     def test_registry_model_safety_is_preserved(self):
         for mutation in ('duplicate', 'unsupported-images', 'none-configured'):

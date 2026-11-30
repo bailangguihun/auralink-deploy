@@ -99,6 +99,51 @@ class SuccessorPolicyTests(unittest.TestCase):
             self.plan['successor']['migrations'][0]['path'] = '/rebound/V001__catalog_contract.sql'
             guard.render_assistant_rollout_successor_policy(self.old, self.plan)
 
+    def test_tavily_binds_core_configuration_and_uses_it_as_next_rollback_baseline(self):
+        from core_business import TAVILY_CONFIGURATION
+        from assistant_rollout_prepare import catalog_admin_migrations
+
+        upgrade = self.old['upgrade']
+        original = [{'version': name[:4], 'name': name, 'sha256': digest, 'path': '/retained/' + name}
+                    for name, digest in [*ar.MIGRATION_SHA256.items(), ar.STUDIO_MIGRATION]]
+        upgrade['assistant'].update(mode='enabled', retrieval_profile='artwork-only-v1', migrations=original)
+        upgrade['configuration']['assistant'] = {'enabled': True}
+        self.old['runtime_modules'].update({'assistant_acceptance.py': '2'*64, 'assistant_release.py': '3'*64})
+        self.plan['schema'] = controller.SUCCESSOR
+        proof = self.plan['successor']
+        proof['tavily'] = {'configuration': TAVILY_CONFIGURATION, 'after_sha256': '8'*64}
+        proof['migrations'] = catalog_admin_migrations(original, ar)
+        self.plan['files'].update({'assistant_acceptance.py': {'after_sha256': '9'*64},
+                                   'assistant_release.py': {'after_sha256': '4'*64}})
+        self.assertIn('assistant_acceptance.py', controller.files(self.plan))
+
+        old = deepcopy(self.old)
+        installed = guard.render_assistant_rollout_successor_policy(self.old, self.plan)
+        self.assertEqual(self.old, old)
+        bound = installed['upgrade']
+        self.assertEqual(bound['assistant']['web_search_model_ids'], ['text', 'vision'])
+        self.assertEqual(bound['assistant']['configuration_sha256'], '8'*64)
+        self.assertEqual(bound['configuration'], {
+            'before_sha256': 'c'*64, 'after_sha256': '8'*64,
+            'assistant': {'enabled': True, **TAVILY_CONFIGURATION},
+        })
+        self.assertEqual(installed['runtime_modules']['assistant_acceptance.py'], '9'*64)
+
+        next_plan = deepcopy(self.plan)
+        next_plan['current_release'] = {**self.plan['current_release'], 'commit_sha': self.candidate['commit_sha'],
+                                        'artifact_sha256': self.candidate['artifact_sha256']}
+        next_proof = next_plan['successor']
+        next_proof['candidate'].update(commit_sha='5'*40, artifact_sha256='5'*64, payload_fingerprint='5'*64)
+        next_proof['ai_snapshot_core'] = self.plan['current_release']
+        del next_proof['tavily'], next_proof['migrations']
+        next_policy = guard.render_assistant_rollout_successor_policy(installed, next_plan)
+        self.assertEqual(next_policy['upgrade']['configuration']['before_sha256'], '8'*64)
+        self.assertEqual(next_policy['upgrade']['assistant']['retrieval_profile'], 'tavily-v1')
+
+        del proof['migrations']
+        with self.assertRaisesRegex(guard.Refused, 'illustration_tavily_predecessor'):
+            guard.render_assistant_rollout_successor_policy(old, self.plan)
+
     def test_rejects_wrong_predecessor_or_repackaging(self):
         value = guard.render_assistant_rollout_successor_policy(self.old, self.plan)
         with self.assertRaisesRegex(guard.Refused, 'successor_predecessor'):

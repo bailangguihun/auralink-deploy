@@ -523,7 +523,7 @@ def validate_existing_assistant_configuration(raw, policy, *, expected_values=No
              'successor_knowledge_configuration')
 
 
-def render_tavily_configuration(before, policy):
+def render_tavily_configuration(before, policy, *, verify_after=True):
     """Add only the fixed Tavily properties to the reviewed Core configuration."""
     config = policy['upgrade']['configuration']
     expected_before = {key: value for key, value in config['assistant'].items()
@@ -535,7 +535,8 @@ def render_tavily_configuration(before, policy):
     for key, value in sorted(TAVILY_CONFIGURATION.items()):
         after += ('auralink.assistant.' + key + ': ' + json.dumps(value, ensure_ascii=True) + '\n').encode()
     validate_existing_assistant_configuration(after, policy)
-    must(sha(after) == config['after_sha256'], 'tavily_configuration_after')
+    if verify_after:
+        must(sha(after) == config['after_sha256'], 'tavily_configuration_after')
     return after
 
 
