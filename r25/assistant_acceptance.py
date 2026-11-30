@@ -61,7 +61,7 @@ def _storage(value, configured, history_only):
          'assistant_http_upload_mode')
 
 
-def _models(value, configured, retrieval_profile=None, web_search_model_ids=None):
+def _models(value, configured, retrieval_profile=None, web_search_model_ids=None, *, require_web_search=True):
     digest = configured.get('execution.expected-config-sha256')
     must(type(digest) is str and re.fullmatch('[a-f0-9]{64}', digest) and
          type(value.get('contractVersion')) is int and value['contractVersion'] == 1 and
@@ -100,9 +100,15 @@ def _models(value, configured, retrieval_profile=None, web_search_model_ids=None
              'assistant_http_tavily_models_not_ready')
         capabilities = value.get('executionCapabilities')
         must(type(capabilities) is dict and type(capabilities.get('citationTypes')) is list and
-             'WEB_RESULT' in capabilities['citationTypes'] and value.get('webSearch') == {'state': 'AVAILABLE'},
-             'assistant_http_tavily_not_ready')
+             'WEB_RESULT' in capabilities['citationTypes'], 'assistant_http_tavily_ai_not_ready')
+        if require_web_search:
+            must(value.get('webSearch') == {'state': 'AVAILABLE'}, 'assistant_http_tavily_not_ready')
     return len(models), len(usable), digest
+
+
+def verify_tavily_ai_capability(configured, *, get_authenticated):
+    registry = json_response(PATHS[2], get=get_authenticated)
+    _models(registry, configured, 'tavily-v1', ['text', 'vision'], require_web_search=False)
 
 
 def verify_assistant_http(policy, *, get_authenticated, get=request):
