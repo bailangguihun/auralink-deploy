@@ -225,6 +225,14 @@ def render_assistant_rollout_successor_policy(old, plan):
     upgrade['core_followup'].update(schema=ASSISTANT_ILLUSTRATION_SUCCESSOR_SCHEMA,
                                     predecessor_policy_sha256=old_sha)
     assistant = upgrade['assistant']
+    if 'migrations' in plan['successor']:
+        previous = assistant['migrations']
+        migrations = plan['successor']['migrations']
+        must(type(migrations) is list and len(migrations) == 19 and len(previous) in (17, 18) and
+             migrations[:len(previous)] == previous, 'catalog_admin_migration_prefix')
+        must('assistant_release.py' in plan['files'] and 'assistant_release.py' in value['runtime_modules'],
+             'catalog_admin_migration_controller')
+        assistant['migrations'] = deepcopy(migrations)
     assistant.update(baseline_policy_sha256=old_sha,
                      baseline_payload_fingerprint=prior['payload_fingerprint'],
                      compatible_recovery_jar_sha256=baseline['artifact_sha256'],
@@ -1236,7 +1244,15 @@ class BusinessGuard:
             must(len(raw) == record['artifact_bytes'] and
                  payload_fingerprint(path) == record['payload_fingerprint'], 'business_live_payload')
         module = business_module(value)
-        module.verify_compatibility(value, lambda sql: module.readonly_query(value, sql, fd))
+        def query(sql):
+            return module.readonly_query(value, sql, fd)
+
+        upgrade = value['upgrade']
+        if (is_assistant_rollout_successor(value) and len(upgrade['assistant']['migrations']) == 19
+                and backend == upgrade['candidate']['artifact_sha256']):
+            module.verify_compatibility(value, query, require_committed_schema=True)
+        else:
+            module.verify_compatibility(value, query)
         if record.get('schema') == BUSINESS_RECORD_SCHEMA:
             module.verify_assets(value)
         return {'schema': 'R25_CORE_BUSINESS_ELIGIBILITY_V2', 'artifact_sha256': backend}

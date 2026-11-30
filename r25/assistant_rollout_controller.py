@@ -130,6 +130,14 @@ def validate(plan):
 
 def validate_successor(value):
     fields = {'candidate', 'web', 'core_journal_sha256', 'ai_journal_sha256', 'ai_snapshot_sha256'}
+    if 'migrations' in value:
+        fields.add('migrations')
+        migrations = value['migrations']
+        must(type(migrations) is list and len(migrations) == 19, 'catalog_admin_migration_inventory')
+        for number, entry in enumerate(migrations, 1):
+            _fields(entry, {'version', 'name', 'sha256', 'path'}, 'catalog_admin_migration_entry')
+            must(entry['version'] == f'V{number:03d}', 'catalog_admin_migration_order')
+            guard.digest_value(entry['sha256'])
     if 'ai_snapshot_core' in value:
         fields.add('ai_snapshot_core')
         reference = value['ai_snapshot_core']
@@ -161,7 +169,10 @@ def validate_successor(value):
 
 
 def files(plan):
-    return FILES + SUCCESSOR_FILES if plan.get('schema') == SUCCESSOR else FILES
+    if plan.get('schema') != SUCCESSOR:
+        return FILES
+    migration_files = ('assistant_release.py',) if 'migrations' in plan.get('successor', {}) else ()
+    return FILES + SUCCESSOR_FILES + migration_files
 
 
 def entries(plan):
@@ -451,6 +462,11 @@ def _install(rt, plan, folder, path, approval_sha256):
     observed = _target_hashes(rt, plan, 'before')
     rt.verify_current(rt.current())
     rt.require_no_active_work()
+    if 'migrations' in plan.get('successor', {}):
+        helper = folder / 'after' / 'assistant_release.py'
+        release = guard.source_module(helper, 'catalog_admin_install_release', guard.read_file(
+            helper, expected=plan['files']['assistant_release.py']['after_sha256']))
+        release.migration_inventory(plan['successor']['migrations'])
     engine = rt.engine()
     must(engine.watchdog_identity() is not None, 'assistant_rollout_original_watchdog_required')
     checkpoint = _community(rt, plan, engine)
