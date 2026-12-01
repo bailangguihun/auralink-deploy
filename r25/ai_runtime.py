@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 
 import ai_release_guard as guard
-from core_acceptance import NoRedirect, verify_http
+from core_acceptance import NoRedirect, authenticated_request, verify_http
 from core_runtime import CoreRuntime, must
 from publisher_transaction import Release
 from r25_storage import R25Storage
@@ -307,8 +307,9 @@ class AIRuntime:
     def validate_recovery(self, tx):
         self.core.require_lease()
         policy = guard.core.policy()
-        must(not guard.core.is_assistant_rollout_successor(policy), 'illustration_successor_ai_is_frozen')
-        if guard.core.is_assistant_rollout(policy):
+        if guard.core.is_assistant_rollout_successor(policy):
+            guard.core.require_critic_successor_transaction(policy, tx)
+        elif guard.core.is_assistant_rollout(policy):
             guard.core.verify_assistant_rollout_ai(policy, for_start=False)
         journal, snapshot = self.load(tx)
         must(self.read(STORE / 'ACTIVE.json').get('transaction_id') == tx, 'ai_not_active_transaction')
@@ -417,6 +418,14 @@ class AIRuntime:
         must(engine.active('java', 19080), 'restored_core_java_identity')
         if 'configuration_transition' in snapshot:
             http = self.core.acceptance(Release(**snapshot['core']), minimum_total=snapshot['minimum_total'])
+        policy = guard.core.policy()
+        if not restoring and guard.core.is_assistant_rollout_successor(policy):
+            path = ROOT / 'operations/r25-publisher/assistant_acceptance.py'
+            verifier = guard.core.source_module(path, 'r25_critic_successor_acceptance',
+                                               guard.read_file(path, expected=policy['runtime_modules'][path.name]))
+            token = self.core.read(guard.core.STORE / 'ACCEPTANCE_SESSION.json').get('bearer')
+            verifier.verify_tavily_ai_capability(policy['upgrade']['configuration']['assistant'],
+                                                get_authenticated=authenticated_request(token))
         engine.frontend('status', self.core.fd)
         engine.tunnel.status()
         engine.watchdog_start_locked()

@@ -130,6 +130,14 @@ def validate(plan):
 
 def validate_successor(value):
     fields = {'candidate', 'web', 'core_journal_sha256', 'ai_journal_sha256', 'ai_snapshot_sha256'}
+    if 'critic_candidate' in value:
+        fields.add('critic_candidate')
+        candidate = value['critic_candidate']
+        hashes = {'commit_sha', 'source_tree_sha256', 'candidate_manifest_sha256', 'archive_sha256', 'policy_sha256'}
+        _fields(candidate, hashes | {'github_run_id', 'github_run_attempt'}, 'illustration_critic_candidate_fields')
+        _hashes({key: candidate[key] for key in hashes}, short=('commit_sha',))
+        _run({'run_id': candidate['github_run_id'], 'run_attempt': candidate['github_run_attempt']})
+        must('tavily' not in value, 'illustration_critic_tavily_requires_committed_ai')
     if 'tavily' in value:
         fields.add('tavily')
         tavily = value['tavily']
@@ -179,8 +187,8 @@ def files(plan):
     if plan.get('schema') != SUCCESSOR:
         return FILES
     migration_files = ('assistant_release.py',) if 'migrations' in plan.get('successor', {}) else ()
-    tavily_files = ('assistant_acceptance.py',) if 'tavily' in plan.get('successor', {}) else ()
-    return FILES + SUCCESSOR_FILES + migration_files + tavily_files
+    verification_files = ('assistant_acceptance.py',) if {'tavily', 'critic_candidate'} & plan.get('successor', {}).keys() else ()
+    return FILES + SUCCESSOR_FILES + migration_files + verification_files
 
 
 def entries(plan):
