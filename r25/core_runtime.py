@@ -568,6 +568,9 @@ class CoreRuntime:
         self.require_lease()
         active = self.read(STORE / 'ACTIVE.json')
         must(active.get('transaction_id') == plan.transaction_id, 'recovery_not_active_transaction')
+        policy_path = STORE / 'POLICY.json'
+        if policy_path.exists():
+            guard.require_critic_restored_before_core_rollback(self.read(policy_path))
         must(self.current() in (plan.current, plan.candidate), 'recovery_current_drift')
         document = self.snapshot_document(plan)
         self.verify_candidate(plan.current)
