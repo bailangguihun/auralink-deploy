@@ -125,6 +125,10 @@ def validate(plan):
     _hashes({key: deploy[key] for key in ('archive_sha256', 'manifest_sha256')})
     if successor:
         validate_successor(plan['successor'])
+        if 'retained_web' in plan['successor']:
+            web = plan['successor']['web']
+            must(all(web[key] == digest for key, digest in plan['frontend'].items()),
+                 'illustration_retained_web_pair')
     return plan
 
 
@@ -159,6 +163,13 @@ def validate_successor(value):
         _fields(reference, {'commit_sha', 'artifact_sha256', 'accepted_record_sha256'},
                 'illustration_successor_ai_core_reference')
         _hashes(reference, short=('commit_sha',))
+    if 'retained_web' in value:
+        fields.add('retained_web')
+        retained = value['retained_web']
+        _fields(retained, {'core_transaction_id'}, 'illustration_retained_web_fields')
+        guard.digest_value(retained['core_transaction_id'], 32)
+        must('ai_snapshot_core' in value and not {'critic_candidate', 'tavily', 'migrations'} & value.keys(),
+             'illustration_retained_web_scope')
     _fields(value, fields, 'illustration_successor_fields')
     for key in ('core_journal_sha256', 'ai_journal_sha256', 'ai_snapshot_sha256'):
         guard.digest_value(value[key])
@@ -186,6 +197,8 @@ def validate_successor(value):
 def files(plan):
     if plan.get('schema') != SUCCESSOR:
         return FILES
+    if 'retained_web' in plan.get('successor', {}):
+        return FILES + SUCCESSOR_FILES + ('assistant_backup.py', 'assistant_release.py', 'assistant_runtime.py')
     migration_files = ('assistant_release.py',) if 'migrations' in plan.get('successor', {}) else ()
     verification_files = ('assistant_acceptance.py',) if {'tavily', 'critic_candidate'} & plan.get('successor', {}).keys() else ()
     return FILES + SUCCESSOR_FILES + migration_files + verification_files
@@ -269,10 +282,13 @@ def verify_successor_preimages(rt, plan, *, paths):
     guard.load_assistant_rollout_successor_parent(plan, read=rt.read)
     evidence = plan['successor']
     rollout = plan['assistant_rollout']
-    verify_successor_web_preimage(plan['frontend'], evidence['web'])
+    retained = evidence.get('retained_web')
+    verify_successor_web_preimage(plan['frontend'], evidence['web'], retained=retained is not None)
     for name in ('core', 'ai'):
         active = rt.read(paths[name + '_active_sha256'], rollout[name + '_active_sha256'])
         tx = guard.digest_value(active.get('transaction_id'), 32)
+        if name == 'core' and retained is not None:
+            must(tx == retained['core_transaction_id'], 'illustration_retained_web_core_transaction')
         folder = paths[name + '_active_sha256'].parent / 'transactions' / tx
         receipt = rt.read(folder / 'journal.json', evidence[name + '_journal_sha256'])
         must(receipt.get('phase') == 'COMMITTED' and receipt.get('transaction_id') == tx and
@@ -282,7 +298,10 @@ def verify_successor_preimages(rt, plan, *, paths):
             rt.identity(folder / 'snapshot.json', expected_sha256=evidence['ai_snapshot_sha256'])
 
 
-def verify_successor_web_preimage(before, web):
+def verify_successor_web_preimage(before, web, *, retained=False):
+    if retained:
+        guard.verify_retained_web_receipt(before, web)
+        return
     stage = guard.LOCK.parent / ('frontend-selection-transition-' + web['receipt_stamp'])
     state = guard.private_record(stage / 'state.json', web['receipt_sha256'])
     must(state.get('state') == 'COMMITTED' and state.get('expected_commit') == web['commit_sha'] and
@@ -478,11 +497,19 @@ def _install(rt, plan, folder, path, approval_sha256):
     observed = _target_hashes(rt, plan, 'before')
     rt.verify_current(rt.current())
     rt.require_no_active_work()
-    if 'migrations' in plan.get('successor', {}):
+    successor = plan.get('successor', {})
+    if 'retained_web' in successor:
+        helper = folder / 'after' / 'assistant_backup.py'
+        backup = guard.source_module(helper, 'illustration_retained_web_install_backup', guard.read_file(
+            helper, expected=plan['files']['assistant_backup.py']['after_sha256']))
+        backup.require_terminal(rt)
+        value = guard.policy()
+        guard.business_module(value).verify_compatibility(value, rt.query, require_committed_schema=True)
+    elif 'migrations' in successor:
         helper = folder / 'after' / 'assistant_release.py'
         release = guard.source_module(helper, 'catalog_admin_install_release', guard.read_file(
             helper, expected=plan['files']['assistant_release.py']['after_sha256']))
-        release.migration_inventory(plan['successor']['migrations'])
+        release.migration_inventory(successor['migrations'])
     engine = rt.engine()
     must(engine.watchdog_identity() is not None, 'assistant_rollout_original_watchdog_required')
     checkpoint = _community(rt, plan, engine)

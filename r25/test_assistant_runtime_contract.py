@@ -1,11 +1,14 @@
 """Exact contract wiring negatives, independent from real PG rehearsal evidence."""
+from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 import json
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import assistant_runtime
 import core_business as business
 import core_release_guard as guard
 import test_core_business as legacy
@@ -75,5 +78,104 @@ class AssistantContract(unittest.TestCase):
         with patch.object(business,'acceptance_queries',return_value=frozenset()):
             with self.assertRaisesRegex(business.Refused,'readonly_sql_contract'):business.readonly_query(policy,business.ASSISTANT_LEDGER_SQL,7)
             with self.assertRaisesRegex(business.Refused,'readonly_sql_contract'):business.readonly_query(policy,business.ASSISTANT_IDLE_SQL,7)
+
+class RetainedWebSchemaTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.rt = Mock()
+        self.rt.transaction_folder.return_value = self.folder
+        self.rt.read.side_effect = lambda path: json.loads(path.read_bytes())
+        self.rt.write.side_effect = lambda path, document: path.write_bytes(guard.encoded(document))
+        self.rt.engine.return_value.active.return_value = None
+        self.rt.engine.return_value.watchdog_identity.return_value = None
+        self.current = SimpleNamespace(artifact_sha256='1' * 64)
+        self.candidate = SimpleNamespace(artifact_sha256='2' * 64)
+        self.entries = [{'version': f'V{number:03}'} for number in range(1, 20)]
+        self.policy = {'upgrade': {
+            'core_followup': {'schema': guard.ASSISTANT_ILLUSTRATION_SUCCESSOR_SCHEMA},
+            'assistant': {
+                'policy_status': 'PRODUCTION_REVIEWED',
+                'artifacts': {'core': {'sha256': self.candidate.artifact_sha256}},
+                'compatible_recovery_jar_sha256': self.current.artifact_sha256,
+                'attachment_root': self.folder / 'attachments',
+                'migrations': self.entries,
+            },
+        }}
+        self.approval = {'successor': {'retained_web': {'core_transaction_id': 'a' * 32}}}
+        self.pg = Mock()
+        self.complete = {'versions': [item['version'] for item in self.entries], 'sha256': 'a' * 64}
+        self.incomplete = {**self.complete, 'versions': self.complete['versions'][:-1]}
+        stack = self.enterContext(ExitStack())
+        stack.enter_context(patch.object(guard, 'policy', return_value=self.policy))
+        self.approved = stack.enter_context(patch.object(
+            guard, 'load_assistant_rollout_approval', return_value=(self.approval, self.folder, 'INSTALLED')))
+        stack.enter_context(patch.object(assistant_runtime, 'pg_control', return_value=self.pg))
+        stack.enter_context(patch.object(assistant_runtime.release, 'validate_contract'))
+        self.inspect = stack.enter_context(patch.object(
+            assistant_runtime.release, 'inspect_schema', return_value=self.complete))
+        self.backup = stack.enter_context(patch.object(assistant_runtime.release, 'backup'))
+        self.migrate = stack.enter_context(patch.object(assistant_runtime.release, 'migrate'))
+
+    def install(self):
+        assistant_runtime.before_install(self.rt, self.current, self.candidate, 'fixture')
+
+    def test_retained_web_keeps_backup_and_schema_receipt_without_rerunning_migrations(self):
+        self.install()
+        self.backup.assert_called_once()
+        self.migrate.assert_not_called()
+        self.assertEqual(self.inspect.call_count, 2)
+        receipt = json.loads((self.folder / 'assistant-journal.json').read_bytes())
+        self.assertEqual(receipt['phase'], 'SCHEMA_READY')
+
+    def test_retained_web_refuses_incomplete_schema_before_backup(self):
+        self.inspect.return_value = self.incomplete
+        with self.assertRaisesRegex(assistant_runtime.release.Refused, 'retained_web_requires_committed_schema'):
+            self.install()
+        self.backup.assert_not_called()
+        self.migrate.assert_not_called()
+
+    def test_retained_web_rechecks_schema_after_backup(self):
+        self.inspect.side_effect = [self.complete, self.incomplete]
+        with self.assertRaisesRegex(assistant_runtime.release.Refused, 'retained_web_requires_committed_schema'):
+            self.install()
+        self.backup.assert_called_once()
+        self.migrate.assert_not_called()
+        self.assertFalse((self.folder / 'assistant-journal.json').exists())
+
+    def test_retained_web_requires_installed_approval(self):
+        self.approved.return_value = (self.approval, self.folder, 'VERIFY_INTENT')
+        with self.assertRaisesRegex(assistant_runtime.release.Refused, 'retained_web_controller_not_installed'):
+            self.install()
+        self.inspect.assert_not_called()
+        self.backup.assert_not_called()
+        self.migrate.assert_not_called()
+
+    def test_combined_successor_keeps_existing_backup_then_migrate(self):
+        self.approval['successor'].clear()
+        self.install()
+        self.backup.assert_called_once()
+        self.migrate.assert_called_once()
+        self.inspect.assert_not_called()
+
+    def test_retained_web_recovery_refuses_incomplete_schema_without_writes(self):
+        self.inspect.return_value = self.incomplete
+        plan = SimpleNamespace(current=self.current, transaction_id='fixture')
+        with self.assertRaisesRegex(assistant_runtime.release.Refused, 'retained_web_requires_committed_schema'):
+            assistant_runtime.recovery(self.rt, plan)
+        self.assertFalse((self.folder / 'assistant-recovery.json').exists())
+        self.migrate.assert_not_called()
+
+    def test_retained_web_recovery_records_preserved_schema_only(self):
+        plan = SimpleNamespace(current=self.current, transaction_id='fixture')
+        assistant_runtime.recovery(self.rt, plan)
+        result = json.loads((self.folder / 'assistant-recovery.json').read_bytes())
+        self.assertEqual(result['schema'], self.complete)
+        self.assertEqual(result['outcome'], 'FORWARD_SCHEMA_PRESERVED')
+        self.assertFalse(result['database_restore'])
+        self.assertFalse(result['automatic_replay'])
+        self.migrate.assert_not_called()
+
 
 if __name__=='__main__':unittest.main()

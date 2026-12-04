@@ -4,6 +4,7 @@ The stage also retains a separate actual PostgreSQL dump/restore rehearsal.
 """
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 import json
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 import assistant_backup as backup
 import assistant_release as release
+import core_publish
 from publisher_transaction import Release, Refused
 from r25_storage import R25Storage, StorageRefused
 
@@ -174,6 +176,120 @@ class ScheduledTests(unittest.TestCase):
         backup.generation_control(self.rt, self.contract, 'resume')
         self.assertFalse(marker.exists())
         self.assertTrue((self.root/'attachments/11111111-1111-1111-1111-111111111111.blob').exists())
+
+    def critic_control(self, action, expected=None):
+        return backup.critic_admission(self.rt, self.contract, action, expected or self.rt.release.commit_sha)
+
+    def test_critic_marker_manages_only_its_own_state_and_is_in_backup(self):
+        store = self.root/'runtime/core-publications'
+        journal = store/'CRITIC_ADMISSION_CONTROL.json'
+        marker = self.root/'attachments/.painting-critique-suspended-v1'
+        self.assertEqual(self.critic_control('status')['outcome'], 'CRITIC_PAUSE_MARKER_ABSENT')
+        self.assertFalse(journal.exists())
+        self.assertFalse(marker.exists())
+        backup.generation_control(self.rt, self.contract, 'suspend')
+        assistant_marker = self.root/'attachments'/release.GENERATION_MARKER
+        assistant_journal = store/'ASSISTANT_GENERATION_CONTROL.json'
+        assistant_bytes = assistant_journal.read_bytes()
+        self.assertEqual(self.critic_control('suspend')['outcome'], 'CRITIC_PAUSE_MARKER_PRESENT')
+        self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(marker.read_bytes(), b'ArtLIVE painting critique submissions suspended v1\n')
+        critic_bytes = journal.read_bytes()
+        self.assertEqual(self.critic_control('status')['outcome'], 'CRITIC_PAUSE_MARKER_PRESENT')
+        self.assertEqual(self.critic_control('suspend')['outcome'], 'CRITIC_PAUSE_MARKER_PRESENT')
+        self.assertEqual(journal.read_bytes(), critic_bytes)
+        self.assertEqual(self.job.run()['outcome'], 'BACKUP_COMMITTED')
+        self.assertEqual((self.job.root/'sets/2026-09-01/files'/marker.name).read_bytes(), marker.read_bytes())
+        self.assertEqual(self.critic_control('resume')['outcome'], 'CRITIC_PAUSE_MARKER_ABSENT')
+        self.assertFalse(marker.exists())
+        self.assertEqual(assistant_marker.read_bytes(), release.GENERATION_MARKER_BYTES)
+        self.assertEqual(assistant_journal.read_bytes(), assistant_bytes)
+
+    def test_critic_control_refuses_wrong_core_commit_without_touching_files(self):
+        marker = self.root/'attachments/.painting-critique-suspended-v1'
+        journal = self.root/'runtime/core-publications/CRITIC_ADMISSION_CONTROL.json'
+        for action in ('status', 'suspend', 'resume'):
+            with self.subTest(action=action):
+                with self.assertRaisesRegex(Refused, 'critic_admission_core_commit'):
+                    self.critic_control(action, 'd'*40)
+                self.assertFalse(marker.exists())
+                self.assertFalse(journal.exists())
+
+    def test_critic_control_refuses_malformed_marker_before_intent(self):
+        marker = self.root/'attachments/.painting-critique-suspended-v1'
+        marker.write_bytes(b'foreign'); marker.chmod(0o600)
+        for action in ('status', 'suspend', 'resume'):
+            with self.subTest(action=action):
+                with self.assertRaises((Refused, StorageRefused)):
+                    self.critic_control(action)
+                self.assertEqual(marker.read_bytes(), b'foreign')
+                self.assertFalse((self.root/'runtime/core-publications/CRITIC_ADMISSION_CONTROL.json').exists())
+
+    def test_critic_control_refuses_linked_marker_even_with_valid_bytes(self):
+        attachment = self.root/'attachments'
+        marker = attachment/release.CRITIC_ADMISSION_MARKER
+        outside = self.root/'preserve'
+        outside.write_bytes(release.CRITIC_ADMISSION_MARKER_BYTES)
+        outside.chmod(0o600)
+        for link in (os.link, os.symlink):
+            with self.subTest(link=link.__name__):
+                link(outside, marker)
+                for action in ('status', 'suspend', 'resume'):
+                    with self.assertRaisesRegex(Refused, 'critic_admission_marker_'):
+                        self.critic_control(action)
+                self.assertFalse((self.root/'runtime/core-publications/CRITIC_ADMISSION_CONTROL.json').exists())
+                marker.unlink()
+        self.assertEqual(outside.read_bytes(), release.CRITIC_ADMISSION_MARKER_BYTES)
+
+    def test_critic_interrupted_toggle_retries_only_same_action_and_core(self):
+        marker = self.root/'attachments/.painting-critique-suspended-v1'
+        journal = self.root/'runtime/core-publications/CRITIC_ADMISSION_CONTROL.json'
+        change = self.rt.storage.atomic_write_json
+        def interrupted(path, value, **options):
+            if path == journal and value.get('phase') == 'COMMITTED':
+                raise OSError('fixture interruption after marker write')
+            return change(path, value, **options)
+        with patch.object(self.rt.storage, 'atomic_write_json', side_effect=interrupted):
+            with self.assertRaises(OSError): self.critic_control('suspend')
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.rt.read(journal)['phase'], 'INTENT')
+        before = journal.read_bytes()
+        self.assertEqual(self.critic_control('status')['outcome'], 'CRITIC_PAUSE_MARKER_PRESENT')
+        self.assertEqual(journal.read_bytes(), before)
+        with self.assertRaisesRegex(Refused, 'intent_requires_same_action'):
+            self.critic_control('resume')
+        previous = self.rt.release
+        self.rt.release = Release(previous.commit_sha, 'e'*64, previous.accepted_record_sha256)
+        with self.assertRaisesRegex(Refused, 'intent_core_release'):
+            self.critic_control('suspend')
+        self.rt.release = previous
+        self.assertEqual(self.critic_control('suspend')['outcome'], 'CRITIC_PAUSE_MARKER_PRESENT')
+        self.assertEqual(self.rt.read(journal)['phase'], 'COMMITTED')
+        with patch.object(self.rt.storage, 'atomic_write_json', side_effect=interrupted):
+            with self.assertRaises(OSError): self.critic_control('resume')
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.rt.read(journal)['phase'], 'INTENT')
+        self.assertEqual(self.critic_control('resume')['outcome'], 'CRITIC_PAUSE_MARKER_ABSENT')
+        self.assertEqual(self.rt.read(journal)['phase'], 'COMMITTED')
+
+    def test_critic_cli_passes_expected_commit_to_managed_command(self):
+        @contextmanager
+        def leased():
+            self.rt.fd = 42
+            try:
+                yield
+            finally:
+                self.rt.fd = None
+        self.rt.fd = None
+        self.rt.lease = leased
+        self.rt.assistant_backup_module = lambda: backup
+        output = StringIO()
+        with patch.object(core_publish, 'CoreRuntime', return_value=self.rt), \
+             patch.object(core_publish.guard, 'policy', return_value={'upgrade': {'assistant': self.contract}}), \
+             patch.object(core_publish.signal, 'signal'), patch('sys.stdout', output):
+            code = core_publish.main(['critic-admission', 'status', '--expected-core-commit', self.rt.release.commit_sha])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output.getvalue())['outcome'], 'CRITIC_PAUSE_MARKER_ABSENT')
 
     def test_bad_marker_is_not_overwritten_and_resume_requires_no_drift(self):
         marker = self.root/'attachments'/release.GENERATION_MARKER

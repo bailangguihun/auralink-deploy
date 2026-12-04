@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import core_release_guard as guard
 import assistant_rollout_prepare as prepare
@@ -191,6 +191,10 @@ class AssistantRolloutControllerTest(unittest.TestCase):
     def require_no_active_work(self):
         self.require_lease()
 
+    def query(self, sql):
+        self.require_lease()
+        raise AssertionError(f'Unstubbed compatibility query: {sql}')
+
     def engine(self):
         self.require_lease()
         return self.service
@@ -248,6 +252,174 @@ class AssistantRolloutControllerTest(unittest.TestCase):
         self.record(self.folder/'review.json', {'reviewed': True})
         for name in self.targets:
             self.write(self.folder/'after'/name, self.after(name))
+
+    def test_retained_web_binds_the_exact_live_frontend_and_controls(self):
+        self.set_successor_plan()
+        plan = self.new_plan
+        evidence = plan['successor']
+        evidence['ai_snapshot_core'] = plan['current_release']
+        evidence['retained_web'] = {'core_transaction_id': '1'*32}
+        evidence['web'].update(plan['frontend'])
+        for name in ('assistant_backup.py', 'assistant_release.py', 'assistant_runtime.py'):
+            plan['files'][name] = {'before_sha256': 'a'*64, 'after_sha256': 'b'*64}
+
+        self.assertEqual(self.controller.validate(plan), plan)
+        self.assertIn('assistant_backup.py', self.controller.files(plan))
+        self.assertIn('assistant_release.py', self.controller.files(plan))
+        self.assertIn('assistant_runtime.py', self.controller.files(plan))
+
+        evidence['web']['selection_sha256'] = '3'*64
+        with self.assertRaisesRegex(Refused, 'illustration_retained_web_pair'):
+            self.controller.validate(plan)
+
+    def test_retained_web_uses_its_own_receipt_verification(self):
+        before = {'selection_sha256': 'a'*64, 'reference_sha256': 'b'*64}
+        web = dict(before, commit_sha='c'*40)
+        with patch.object(guard, 'verify_retained_web_receipt', create=True) as receipt:
+            self.controller.verify_successor_web_preimage(before, web, retained=True)
+        receipt.assert_called_once_with(before, web)
+
+    def set_retained_web_plan(self):
+        self.set_successor_plan()
+        plan = self.new_plan
+        parent = deepcopy(plan)
+        parent['current_release'] = {**plan['current_release'], 'commit_sha': '5'*40}
+        parent['successor']['candidate'].update(
+            {key: self.core[key] for key in ('commit_sha', 'artifact_sha256')})
+        parent['operational']['policy']['after_sha256'] = plan['operational']['policy']['before_sha256']
+        evidence = plan['successor']
+        evidence['retained_web'] = {'core_transaction_id': '1'*32}
+        evidence['ai_snapshot_core'] = parent['current_release']
+        core_journal = self.store/'transactions'/('1'*32)/'journal.json'
+        evidence['core_journal_sha256'] = self.record(core_journal, {
+            'schema': 'R25_CORE_TRANSACTION_V1', 'phase': 'COMMITTED',
+            'transaction_id': '1'*32, 'snapshot_id': '1'*32, 'candidate': self.core,
+            'history': [{'phase': 'COMMITTED', 'at_unix': 1790000000}],
+        })
+
+        guard_lock = patch.object(guard, 'LOCK', self.lock)
+        guard_lock.start()
+        self.addCleanup(guard_lock.stop)
+        read = guard.read_file
+        readable = patch.object(guard, 'read_file', side_effect=lambda path, **kw: read(
+            path, **({'owner': self.owner} | kw)))
+        readable.start()
+        self.addCleanup(readable.stop)
+
+        selection, reference = guard.frontend_paths()
+        previous = (selection.read_bytes(), reference.read_bytes())
+        stamp, commit, build, run = '1790000001000000000', '6'*40, 'retained-build', '15'
+        stage = self.lock.parent / f'frontend-selection-transition-{stamp}'
+        selected = guard.encoded({'commit_sha': commit, 'build_id': build, 'provenance': {'kind': 'git_commit'}})
+        selected_sha = hashlib.sha256(selected).hexdigest()
+        referenced = (f'schema=ARTLIVE_FRONTEND_SELECTION_REFERENCE_V1\nselection_sha256={selected_sha}\n'
+                      f'commit_sha={commit}\nbuild_id={build}\n').encode()
+        state = {'state': 'COMMITTED', 'stage': str(stage), 'selection': str(selection),
+                 'reference': str(reference), 'expected_commit': commit, 'requested_ref': f'{commit}-{run}-1',
+                 'artifact_sha256': '7'*64, 'expected_build_id': build}
+        for side, pair in (('old', previous), ('new', (selected, referenced))):
+            for name, raw in zip(('selection', 'reference'), pair, strict=True):
+                state[f'{side}_{name}_sha'] = self.write(stage/f'{side}.{name}', raw)
+        receipt = self.record(stage/'state.json', state)
+        plan['frontend'] = {'selection_sha256': self.write(selection, selected),
+                            'reference_sha256': self.write(reference, referenced)}
+        evidence['web'] = {**plan['frontend'], 'commit_sha': commit, 'github_run_id': run,
+                           'github_run_attempt': '1', 'archive_sha256': '7'*64, 'build_id': build,
+                           'receipt_stamp': stamp, 'receipt_sha256': receipt}
+        parent['successor']['web'] = deepcopy(evidence['web'])
+        plan['assistant_rollout']['web_commit'] = commit
+        parent_id = hashlib.sha256(guard.encoded(parent)).hexdigest()
+        folder = self.controller.transaction_path(parent_id)
+        self.record(folder/'approval.json', parent)
+        plan['installed_control'] = {'approval_sha256': parent_id,
+                                     'journal_sha256': self.record(folder/'journal.json', {
+                                         'schema': self.controller.SUCCESSOR, 'approval_sha256': parent_id,
+                                         'phase': 'INSTALLED',
+                                     })}
+        plan['assistant_rollout']['control_active_sha256'] = self.record(
+            self.store/'CONTROL_UPGRADE_ACTIVE.json', self.controller._active_record(parent_id))
+        targets = self.controller.targets(plan)
+        backup_helper = Path(prepare.assistant_backup.__file__).read_bytes()
+        original_after = self.after
+
+        def retained_material(name):
+            return backup_helper if name == 'assistant_backup.py' else original_after(name)
+
+        for name in ('assistant_backup.py', 'assistant_release.py', 'assistant_runtime.py'):
+            path, _, mode = targets[name]
+            plan['files'][name] = {
+                'before_sha256': self.write(path, f'old {name}'.encode(), mode),
+                'after_sha256': hashlib.sha256(retained_material(name)).hexdigest(),
+            }
+        with patch.object(self, 'after', side_effect=retained_material):
+            self.store_successor_fixture(plan)
+
+    def test_retained_web_refuses_schema_drift_before_any_install_mutation(self):
+        self.set_retained_web_plan()
+        paths = (self.store/'CONTROL_UPGRADE_ACTIVE.json', *guard.frontend_paths(),
+                 *(path for path, _, _ in self.targets.values()))
+        before = {path: path.read_bytes() for path in paths}
+        verifier = Mock()
+        verifier.verify_compatibility.side_effect = guard.Refused('illustration_core_requires_committed_schema')
+        value = {'verified': 'live predecessor policy'}
+        with patch.object(guard, 'policy', return_value=value), patch.object(guard, 'business_module', return_value=verifier):
+            with self.assertRaisesRegex(guard.Refused, 'illustration_core_requires_committed_schema'):
+                self.install()
+        verifier.verify_compatibility.assert_called_once_with(value, self.query, require_committed_schema=True)
+        self.assertEqual(self.service.stops, 0)
+        self.assertFalse((self.folder/'journal.json').exists())
+        self.assertEqual({path: path.read_bytes() for path in paths}, before)
+
+    def test_retained_web_refuses_backup_started_after_plan_preparation(self):
+        self.set_retained_web_plan()
+        backup = self.root/'runtime/assistant-backups/assistant-daily-v1'
+        day = '2026-12-04'
+        self.record(backup/'ACTIVE.json', {'day': day})
+        run = backup/'runs'/f'{day}.json'
+        self.record(run, {'schema': prepare.assistant_backup.SCHEMA, 'day': day, 'phase': 'STOP_INTENT'})
+        paths = (self.store/'CONTROL_UPGRADE_ACTIVE.json', *guard.frontend_paths(), backup/'ACTIVE.json', run,
+                 *(path for path, _, _ in self.targets.values()))
+        before = {path: path.read_bytes() for path in paths}
+        with patch.object(guard, 'policy', return_value={}), patch.object(guard, 'business_module'):
+            with self.assertRaisesRegex(Refused, 'assistant_backup_recovery_required'):
+                self.install()
+        self.assertEqual(self.service.stops, 0)
+        self.assertFalse((self.folder/'journal.json').exists())
+        self.assertEqual({path: path.read_bytes() for path in paths}, before)
+
+    def test_retained_web_installs_with_verified_receipt_and_preserves_frontend(self):
+        self.set_retained_web_plan()
+        paths = (*guard.frontend_paths(), self.store/'CURRENT.json', self.ai/'CURRENT.json')
+        before = {path: path.read_bytes() for path in paths}
+        verifier = Mock()
+        value = {'verified': 'live predecessor policy'}
+        with patch.object(guard, 'policy', return_value=value), patch.object(guard, 'business_module', return_value=verifier):
+            self.assertEqual(self.install(), 'INSTALLED')
+        verifier.verify_compatibility.assert_called_once_with(value, self.query, require_committed_schema=True)
+        self.assertEqual({path: path.read_bytes() for path in paths}, before)
+        self.assertEqual((self.service.stops, self.service.starts), (1, 1))
+
+    def test_retained_web_recovers_interrupted_controller_install_with_same_frontend(self):
+        self.set_retained_web_plan()
+        paths = (self.store/'CONTROL_UPGRADE_ACTIVE.json', *guard.frontend_paths(),
+                 *(path for path, _, _ in self.targets.values()))
+        before = {path: path.read_bytes() for path in paths}
+        atomic_copy = self.storage.atomic_copy_file
+
+        def fail_runtime(source, target, *args, **kwargs):
+            if source == self.folder/'after/assistant_runtime.py':
+                raise OSError('interrupted retained controller copy')
+            return atomic_copy(source, target, *args, **kwargs)
+
+        with patch.object(guard, 'policy', return_value={}), patch.object(guard, 'business_module'), \
+             patch.object(self.storage, 'atomic_copy_file', side_effect=fail_runtime), \
+             patch.object(self.controller, '_recovery_engine', return_value=self.service):
+            with self.assertRaisesRegex(OSError, 'interrupted retained controller copy'):
+                self.install()
+            self.assertEqual(self.read(self.folder/'journal.json')['phase'], 'RECOVERY_REQUIRED')
+            self.assertEqual(self.recover(), 'RESTORED')
+        self.assertEqual({path: path.read_bytes() for path in paths}, before)
+        self.assertTrue(self.service.running)
 
     def test_second_successor_installs_without_rewriting_parent_or_current_pointers(self):
         self.set_successor_plan()

@@ -581,6 +581,125 @@ class IndependentWebReceiptTests(unittest.TestCase):
         with self.assertRaisesRegex(guard.Refused, 'successor_web_pair'):
             self.check_live(self.core_at)
 
+    def web_identity(self, step, pair, identity, stage=None):
+        if stage is None:
+            stage = self.runtime / f'frontend-selection-transition-{(self.core_at + step) * 10**9}'
+        return self.hashes(pair) | {
+            'commit_sha': identity * 40, 'build_id': 'build-' + identity,
+            'github_run_id': str(step), 'github_run_attempt': '1', 'archive_sha256': self.archive,
+            'receipt_stamp': stage.name.rsplit('-', 1)[-1],
+            'receipt_sha256': sha256((stage / 'state.json').read_bytes()).hexdigest(),
+        }
+
+    def retained_ancestry(self):
+        fixture = SuccessorParentTests()
+        fixture.setUp()
+        fixture.parent['successor'].update(self.approval['successor'], candidate=fixture.plan['current_release'])
+        fixture.parent['frontend'] = self.approval['frontend']
+        fixture.plan['frontend'] = self.hashes(self.intermediate)
+        fixture.plan['assistant_rollout']['web_commit'] = self.approval['successor']['web']['commit_sha']
+        transaction_id, core_journal_sha = '1' * 32, '7' * 64
+        fixture.plan['successor'].update(
+            web=self.web_identity(2, self.intermediate, 'c'), core_journal_sha256=core_journal_sha,
+            retained_web={'core_transaction_id': transaction_id},
+        )
+        journal_path = guard.STORE / 'transactions' / transaction_id / 'journal.json'
+        journal = {
+            'schema': 'R25_CORE_TRANSACTION_V1', 'transaction_id': transaction_id,
+            'snapshot_id': transaction_id,
+            'candidate': fixture.plan['current_release'], 'phase': 'COMMITTED',
+            'history': [{'phase': 'COMMITTED', 'at_unix': self.core_at}],
+        }
+
+        def read(path, expected):
+            if path == journal_path:
+                self.assertEqual(expected, core_journal_sha)
+                return journal
+            return fixture.read(path, expected)
+
+        return fixture, read, journal
+
+    def test_retained_receipt_verifies_the_exact_archived_artifact_and_pair(self):
+        web = self.web_identity(2, self.intermediate, 'c')
+        guard.verify_retained_web_receipt(self.hashes(self.intermediate), web)
+        with self.assertRaises(guard.Refused):
+            guard.verify_retained_web_receipt(self.hashes(self.current), web)
+        with self.assertRaises(guard.Refused):
+            guard.verify_retained_web_receipt(self.hashes(self.intermediate), web | {'build_id': 'unknown'})
+        stage = self.runtime / ('frontend-selection-transition-' + web['receipt_stamp'])
+        (stage / 'new.reference').write_bytes(b'changed')
+        with self.assertRaises(guard.Refused):
+            guard.verify_retained_web_receipt(self.hashes(self.intermediate), web)
+
+    def test_retained_ancestry_checks_archived_pair_at_approval_cutoff(self):
+        fixture, read, _ = self.retained_ancestry()
+        # Step 3 is already live. The reviewed predecessor is still step 2.
+        parent, _ = guard.load_assistant_rollout_successor_parent(fixture.plan, read=read)
+        self.assertEqual(parent, fixture.parent)
+
+    def test_retained_ancestry_rejects_an_uncommitted_or_foreign_core_base(self):
+        fixture, read, journal = self.retained_ancestry()
+        journal['phase'] = 'ACCEPTED'
+        with self.assertRaises(guard.Refused):
+            guard.load_assistant_rollout_successor_parent(fixture.plan, read=read)
+        journal['phase'] = 'COMMITTED'
+        journal['candidate'] = fixture.original_core
+        with self.assertRaises(guard.Refused):
+            guard.load_assistant_rollout_successor_parent(fixture.plan, read=read)
+
+    def test_retained_ancestry_rejects_a_disjoint_web_fork(self):
+        fixture, read, _ = self.retained_ancestry()
+        stage = self.receipt(2, self.pair('e'), self.intermediate, 'c')
+        fixture.plan['successor']['web'] = self.web_identity(2, self.intermediate, 'c', stage)
+        with self.assertRaises(guard.Refused):
+            guard.load_assistant_rollout_successor_parent(fixture.plan, read=read)
+
+    def test_a_later_core_can_retain_the_same_already_reviewed_web_artifact(self):
+        fixture, read, journal = self.retained_ancestry()
+        prior = fixture.parent['successor']
+        prior['retained_web'] = {'core_transaction_id': '9' * 32}
+        prior['web'] = fixture.plan['successor']['web']
+        fixture.parent['frontend'] = fixture.plan['frontend']
+        journal['history'][-1]['at_unix'] = self.core_at + 10
+        # The matching Web receipt may precede the current Core. The complete
+        # ancestry loader independently validates that already-retained parent.
+        guard._verify_retained_web_parent(fixture.plan, fixture.parent, read)
+        fixture.plan['successor']['web'] = prior['web'] | {'archive_sha256': '6' * 64}
+        with self.assertRaises(guard.Refused):
+            guard._verify_retained_web_parent(fixture.plan, fixture.parent, read)
+
+    def test_retained_pair_is_startable_with_old_or_new_core_without_web_switch(self):
+        fixture, _, _ = self.retained_ancestry()
+        self.select(self.intermediate)
+        for core_at in (None, self.core_at + 2):
+            with self.subTest(core_at=core_at):
+                self.assertTrue(guard.verify_assistant_rollout_successor_web({}, fixture.plan, core_at))
+        self.verify_live.assert_called_with({}, 'c' * 40, self.hashes(self.intermediate)['selection_sha256'])
+
+    def test_after_retained_core_commit_a_new_web_must_descend_from_retained_pair(self):
+        fixture, _, _ = self.retained_ancestry()
+        with self.assertRaises(guard.Refused):
+            guard.verify_assistant_rollout_successor_web({}, fixture.plan, None)
+        self.assertTrue(guard.verify_assistant_rollout_successor_web({}, fixture.plan, self.core_at + 2))
+        self.verify_live.assert_called_once_with({}, 'd' * 40, self.hashes(self.current)['selection_sha256'])
+        self.receipt(3, self.anchor, self.current, 'd')
+        with self.assertRaises(guard.Refused):
+            guard.verify_assistant_rollout_successor_web({}, fixture.plan, self.core_at + 2)
+
+    def test_independent_web_may_advance_a_retained_anchor_only_after_core_commit(self):
+        fixture, _, _ = self.retained_ancestry()
+        self.select(self.intermediate)
+        value = {'upgrade': {'core_followup': {'schema': guard.ASSISTANT_ILLUSTRATION_SUCCESSOR_SCHEMA}}}
+        with patch.object(guard.BusinessGuard, 'verify_lease'), \
+             patch.object(guard, 'handoff_values'), \
+             patch.object(guard, 'assistant_rollout_policy', return_value=value), \
+             patch.object(guard, 'load_assistant_rollout_approval', return_value=(fixture.plan, None, 'INSTALLED')), \
+             patch.object(guard, 'verify_assistant_rollout_core'), \
+             patch.object(guard, '_successor_core_committed_at', side_effect=[self.core_at + 2, None]):
+            guard.require_independent_web_publication(101)
+            with self.assertRaises(guard.Refused):
+                guard.require_independent_web_publication(101)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -144,6 +144,9 @@ def main(argv=None):
         modes.add_parser(name)
     modes.add_parser('assistant-backup-retention').add_argument('--apply', action='store_true')
     modes.add_parser('assistant-generation').add_argument('action', choices=('status', 'suspend', 'resume'))
+    critic = modes.add_parser('critic-admission')
+    critic.add_argument('action', choices=('status', 'suspend', 'resume'))
+    critic.add_argument('--expected-core-commit', required=True)
     args = parser.parse_args(argv)
     try:
         rt = CoreRuntime()
@@ -155,13 +158,15 @@ def main(argv=None):
                       if args.command == 'stage' else asdict(Publisher(rt).publish(release)))
         elif args.command in {'recover', 'rollback'}:
             result = asdict(getattr(Publisher(rt), args.command)(args.transaction))
-        elif args.command.startswith('assistant-'):
+        elif args.command.startswith('assistant-') or args.command == 'critic-admission':
             with rt.lease():
                 module = rt.assistant_backup_module()
                 must(module is not None, 'assistant_controller_required')
                 contract = guard.policy()['upgrade']['assistant']
                 if args.command == 'assistant-generation':
                     result = module.generation_control(rt, contract, args.action)
+                elif args.command == 'critic-admission':
+                    result = module.critic_admission(rt, contract, args.action, args.expected_core_commit)
                 elif args.command == 'assistant-backup-status':
                     path = guard.ROOT / 'runtime/assistant-backups/assistant-daily-v1/ACTIVE.json'
                     result = {'outcome': 'NOT_STARTED'} if not path.exists() else rt.read(path)

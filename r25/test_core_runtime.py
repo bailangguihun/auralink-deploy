@@ -5,7 +5,7 @@ tests do not certify onsite file permissions, fsync, processes or live data.
 No production constructor or CLI path override is introduced.
 """
 from dataclasses import asdict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 import core_runtime as runtime_module
-from publisher_transaction import Publisher, Refused, Release
+from publisher_transaction import PublicationFailed, Publisher, Refused, Release
 from r25_storage import StorageRefused, strict_json
 
 
@@ -205,6 +205,133 @@ class RuntimeMethodTests(unittest.TestCase):
         snapshot_id = self.runtime.snapshot(self.old, self.new)
         self.runtime.begin(self.old, self.new, snapshot_id)
         return snapshot_id, self.runtime.load_recovery(snapshot_id)
+
+    def test_retained_web_core_requires_committed_schema_in_compatibility_check(self):
+        guard = runtime_module.guard
+        policy = {'schema': guard.BUSINESS_POLICY_SCHEMA, 'upgrade': {
+            'candidate': asdict(self.new),
+            'core_followup': {'schema': guard.ASSISTANT_ILLUSTRATION_SUCCESSOR_SCHEMA},
+        }}
+        approval = {'successor': {'retained_web': {'core_transaction_id': '1' * 32}}}
+
+        def verify_compatibility(value, query, *, require_committed_schema=False):
+            self.assertEqual(value, policy)
+            if require_committed_schema:
+                raise guard.Refused('illustration_core_requires_committed_schema')
+
+        module = SimpleNamespace(verify_compatibility=verify_compatibility, verify_assets=lambda _: None)
+        with (patch.object(guard, 'policy', return_value=policy),
+              patch.object(guard, 'load_assistant_rollout_approval',
+                           return_value=(approval, self.store, 'INSTALLED')),
+              patch.object(guard, 'business_module', return_value=module)):
+            for candidate in (self.new, self.old):
+                with self.subTest(candidate=candidate):
+                    with self.assertRaisesRegex(guard.Refused, 'illustration_core_requires_committed_schema'):
+                        self.runtime.require_compatible(candidate)
+
+    def test_retained_web_acceptance_requires_authenticated_admin_and_keeps_no_account_data(self):
+        guard = runtime_module.guard
+        self.records[self.new.artifact_sha256]['schema'] = guard.BUSINESS_RECORD_SCHEMA
+        self.runtime.write(self.store / 'ACCEPTANCE_SESSION.json', {'bearer': 'synthetic-fixture-bearer'})
+        policy = {'upgrade': {'core_followup': {'schema': guard.ASSISTANT_ILLUSTRATION_SUCCESSOR_SCHEMA}}}
+        approval = {'successor': {'retained_web': {'core_transaction_id': '1' * 32}}}
+        role = 'ROLE_ADMIN'
+
+        def authenticated_get(path):
+            self.assertEqual(path, '/api/v1/admin/session')
+            return 200, 'application/json', encoded({'role': role, 'email': 'fixture-private@example.invalid'})
+
+        with (patch.object(guard, 'policy', return_value=policy),
+              patch.object(guard, 'load_assistant_rollout_approval',
+                           return_value=(approval, self.store, 'VERIFY_INTENT')),
+              patch.object(runtime_module, 'verify_knowledge_http', return_value={}),
+              patch.object(runtime_module, 'authenticated_request', return_value=authenticated_get)):
+            receipt = self.runtime.acceptance(self.new)
+            self.assertEqual(receipt['admin_session'], {'http_status': 200})
+            self.assertNotIn('fixture-private', json.dumps(receipt))
+            role = 'ROLE_USER'
+            with self.assertRaisesRegex(Refused, 'retained_web_admin_session'):
+                self.runtime.acceptance(self.new)
+
+    @contextmanager
+    def retained_web_publisher(self):
+        guard = runtime_module.guard
+        before = {
+            self.live['application'].parent / 'frontend-selection.json': b'live selected Web bytes',
+            self.live['application'].parent / 'frontend-selection.reference': b'live referenced Web bytes',
+        }
+        for path, raw in before.items():
+            path.write_bytes(raw)
+        self.assertNotIn(next(iter(before)), self.live.values())
+        original_engine = self.runtime.engine
+
+        def check_web():
+            self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+        def engine(**kwargs):
+            instance = original_engine(**kwargs)
+
+            def frontend(action, fd):
+                self.assertEqual((action, fd), ('status', 17))
+                check_web()
+
+            instance.frontend = frontend
+            return instance
+
+        self.runtime.engine = engine
+        self.runtime.lease = nullcontext
+        self.runtime.verify_controls = lambda: None
+        self.runtime.acceptance = lambda release, minimum_total=1: {'gallery_total': 123}
+        self.records[self.new.artifact_sha256]['schema'] = guard.BUSINESS_RECORD_SCHEMA
+        policy = {'schema': guard.BUSINESS_POLICY_SCHEMA, 'upgrade': {
+            'baseline_release': asdict(self.old), 'candidate': asdict(self.new),
+            'core_followup': {'schema': guard.ASSISTANT_ILLUSTRATION_SUCCESSOR_SCHEMA},
+        }}
+        approval = {'successor': {'retained_web': {'core_transaction_id': '9' * 32}}}
+
+        def compatibility(value, query, *, require_committed_schema=False):
+            self.assertEqual(value, policy)
+            self.assertTrue(require_committed_schema)
+            check_web()
+
+        module = SimpleNamespace(
+            verify_compatibility=compatibility, verify_assets=lambda _: None, verify_process=lambda *_, **__: None,
+            render_configuration=lambda raw, _: raw)
+        with (patch.object(guard, 'policy', return_value=policy),
+              patch.object(guard, 'load_assistant_rollout_approval',
+                           return_value=(approval, self.store, 'INSTALLED')),
+              patch.object(guard, 'business_module', return_value=module),
+              patch.object(guard, 'verify_assistant_rollout_successor_web',
+                           side_effect=lambda *_, **__: check_web()) as verify_web):
+            yield Publisher(self.runtime), check_web, verify_web
+
+    def test_retained_web_core_publish_and_explicit_rollback_preserve_selected_web(self):
+        with self.retained_web_publisher() as (publisher, check_web, verify_web):
+            result = publisher.publish(self.new)
+            self.assertEqual(result.outcome, 'COMMITTED')
+            self.assertEqual(self.runtime.current(), self.new)
+            check_web()
+            self.assertEqual(publisher.rollback(result.transaction_id).outcome, 'RESTORED')
+            verify_web.assert_called_once()
+            self.assertEqual(self.runtime.current(), self.old)
+            self.assertEqual(self.events.count('java_started'), 2)
+            check_web()
+
+    def test_failed_retained_web_core_start_restores_old_jar_without_changing_web(self):
+        with self.retained_web_publisher() as (publisher, check_web, _):
+            def acceptance(release, minimum_total=1):
+                if release == self.new:
+                    raise Refused('candidate_http_failed')
+                return {'gallery_total': 123}
+
+            self.runtime.acceptance = acceptance
+            with self.assertRaises(PublicationFailed) as outcome:
+                publisher.publish(self.new)
+            self.assertTrue(outcome.exception.recovered)
+            self.assertEqual(self.runtime.current(), self.old)
+            for name in ('release-jar', 'preview-jar'):
+                self.assertEqual(self.live[name].read_bytes(), self.original[name])
+            check_web()
 
     def test_snapshot_has_complete_fixed_backups_and_bound_after_images(self):
         snapshot_id = self.runtime.snapshot(self.old, self.new)

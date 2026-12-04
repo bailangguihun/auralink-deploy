@@ -99,6 +99,10 @@ ASSISTANT_TABLES = ('assistant_sessions','assistant_branches','assistant_message
     'assistant_stage_classifications','assistant_choice_cards')
 GENERATION_MARKER = '.generation-suspended-v1'
 GENERATION_MARKER_BYTES = b'ArtLIVE Assistant generation suspended v1\n'
+CRITIC_ADMISSION_MARKER = '.painting-critique-suspended-v1'
+CRITIC_ADMISSION_MARKER_BYTES = b'ArtLIVE painting critique submissions suspended v1\n'
+PAUSE_MARKER_CONTENTS = {GENERATION_MARKER: GENERATION_MARKER_BYTES,
+                         CRITIC_ADMISSION_MARKER: CRITIC_ADMISSION_MARKER_BYTES}
 
 
 def must(ok, reason):
@@ -322,6 +326,11 @@ def reconcile_migration(pg, entries):
             'automatic_replay':False,'database_restore':False}
 
 
+def attachment_filename(name):
+    return (type(name) is str and (name == '.assistant-attachments-v1' or name in PAUSE_MARKER_CONTENTS
+            or re.fullmatch(r'[a-f0-9-]{36}\.(blob|part)', name) is not None))
+
+
 def file_inventory(root):
     root = Path(root)
     must(root.is_absolute() and root.is_dir() and not any(p.is_symlink() for p in (root,*root.parents)), 'assistant_attachment_root')
@@ -332,10 +341,11 @@ def file_inventory(root):
     result=[]
     for path in sorted(root.iterdir()):
         # The private store is flat; never traverse another module or symlink.
-        must(path.name in ('.assistant-attachments-v1', GENERATION_MARKER) or re.fullmatch(r'[a-f0-9-]{36}\.(blob|part)',path.name), 'assistant_unowned_attachment_file')
+        must(attachment_filename(path.name), 'assistant_unowned_attachment_file')
         raw=regular(path); meta=path.stat()
-        if path.name == GENERATION_MARKER:
-            must(raw == GENERATION_MARKER_BYTES and stat.S_IMODE(meta.st_mode) == 0o600, 'assistant_generation_marker')
+        if path.name in PAUSE_MARKER_CONTENTS:
+            must(raw == PAUSE_MARKER_CONTENTS[path.name] and stat.S_IMODE(meta.st_mode) == 0o600,
+                 'assistant_generation_marker' if path.name == GENERATION_MARKER else 'critic_admission_marker')
         must(stat.S_IMODE(meta.st_mode) in (0o600,0o400) and (meta.st_uid,meta.st_gid)==(root.stat().st_uid,root.stat().st_gid),'assistant_attachment_permissions')
         result.append({'name':path.name,'bytes':len(raw),'sha256':sha(raw),'uid':meta.st_uid,'gid':meta.st_gid,'mode':stat.S_IMODE(meta.st_mode)})
     return result
@@ -396,9 +406,11 @@ def restore_disposable(pg, backup_root, destination, *, expected_manifest_sha256
     destination=Path(destination)
     must(not destination.exists(),'assistant_restore_files_target_exists')
     for item in manifest['files']:
-        must(item['name'] in ('.assistant-attachments-v1', GENERATION_MARKER) or re.fullmatch(r'[a-f0-9-]{36}\.(blob|part)',item['name']),'assistant_backup_filename')
+        must(attachment_filename(item['name']),'assistant_backup_filename')
         must(item['mode'] in (0o600,0o400),'assistant_backup_file_mode')
-        regular(folder/'files'/item['name'],item['sha256'])
+        raw = regular(folder/'files'/item['name'],item['sha256'])
+        if item['name'] == CRITIC_ADMISSION_MARKER:
+            must(raw == CRITIC_ADMISSION_MARKER_BYTES and item['mode'] == 0o600, 'critic_admission_marker')
     pg.restore_disposable(folder/'database.dump',explicitly_disposable=True)
     destination.mkdir(mode=0o700)
     for item in manifest['files']:

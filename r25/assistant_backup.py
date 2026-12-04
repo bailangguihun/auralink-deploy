@@ -7,6 +7,7 @@ publication backups and user attachments are never retention targets.
 from dataclasses import asdict
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 
@@ -187,8 +188,7 @@ class ScheduledBackup:
             manifest = {'database.dump': document['database_sha256'], 'manifest.json': record['manifest_sha256']}
             for item in document['files']:
                 name = item['name']
-                must(name in ('.assistant-attachments-v1', release.GENERATION_MARKER) or re.fullmatch(r'[a-f0-9-]{36}\.(blob|part)', name),
-                     'assistant_backup_retention_filename')
+                must(release.attachment_filename(name), 'assistant_backup_retention_filename')
                 must('files/' + name not in manifest, 'assistant_backup_duplicate_file')
                 manifest['files/' + name] = item['sha256']
         if missing and not base.exists():
@@ -207,7 +207,7 @@ class ScheduledBackup:
         for name in observed:
             # Stored intent is still constrained; no ../ or arbitrary target.
             must(name in ('database.dump', 'manifest.json') or
-                 re.fullmatch(r'files/(?:\.assistant-attachments-v1|\.generation-suspended-v1|[a-f0-9-]{36}\.(?:blob|part))', name),
+                 (name.startswith('files/') and release.attachment_filename(name.removeprefix('files/'))),
                  'assistant_backup_retention_filename')
             self.rt.identity(base / name, expected_sha256=manifest[name], expected_owner=self.rt.storage.owner, expected_mode=0o600)
         return manifest
@@ -246,24 +246,61 @@ class ScheduledBackup:
         return report
 
 
-def generation_control(rt, contract, action):
-    """Local operator control; no new API/daemon and no implicit resume."""
-    rt.require_lease()
-    rt.require_terminal_component_transactions()
-    must(action in ('status', 'suspend', 'resume'), 'assistant_generation_action')
+def _pause_marker(rt, contract, marker_name, marker_bytes, scope):
     root = Path(contract['attachment_root'])
     must(root.is_absolute() and root.is_dir() and
          not any(p.is_symlink() for p in (root, *root.parents)), 'assistant_attachment_root')
     must(root.stat().st_mode & 0o777 == 0o700, 'assistant_attachment_root_mode')
     must(release.regular(root / '.assistant-attachments-v1') == b'ArtLIVE Assistant private attachments v1\n',
          'assistant_attachment_namespace')
-    marker = root / release.GENERATION_MARKER
+    marker = root / marker_name
     owner = (root.stat().st_uid, root.stat().st_gid)
-    marker_digest = release.sha(release.GENERATION_MARKER_BYTES)
-    must(not marker.is_symlink(), 'assistant_generation_marker_symlink')
+    marker_digest = release.sha(marker_bytes)
+    must(not marker.is_symlink(), f'{scope}_marker_symlink')
     present = marker.exists()
     if present:
-        rt.identity(marker, expected_sha256=marker_digest, expected_owner=owner, expected_mode=0o600)
+        _verify_pause_marker(rt, marker, marker_bytes, marker_digest, owner, scope)
+    return marker, owner, marker_digest, present
+
+
+def _verify_pause_marker(rt, marker, marker_bytes, marker_digest, owner, scope):
+    if scope == 'critic_admission':
+        must(marker.lstat().st_nlink == 1, 'critic_admission_marker_links')
+    rt.identity(marker, expected_sha256=marker_digest, expected_bytes=len(marker_bytes),
+                expected_owner=owner, expected_mode=0o600)
+    if scope == 'critic_admission':
+        must(marker.lstat().st_nlink == 1, 'critic_admission_marker_links')
+
+
+def _archive_pause_record(rt, path, folder_name, digest):
+    folder = guard.STORE / folder_name
+    rt.storage.mkdir_private(folder)
+    target = folder / (digest + '.json')
+    if target.exists():
+        rt.identity(target, expected_sha256=digest)
+    else:
+        rt.storage.atomic_copy_file(path, target, digest)
+
+
+def _apply_pause_marker(rt, marker, marker_bytes, marker_digest, owner, *, desired, present, scope):
+    if desired and not present:
+        rt.storage.atomic_write_bytes(marker, marker_bytes, target_owner=owner, mode=0o600)
+    elif not desired and present:
+        rt.storage.remove_bound_file(marker, marker_digest, expected_owner=owner)
+    must(not marker.is_symlink() and marker.exists() == desired, f'{scope}_state')
+    if desired:
+        _verify_pause_marker(rt, marker, marker_bytes, marker_digest, owner, scope)
+
+
+def generation_control(rt, contract, action):
+    """Local operator control through the existing Assistant marker and journal."""
+    rt.require_lease()
+    rt.require_terminal_component_transactions()
+    must(action in ('status', 'suspend', 'resume'), 'assistant_generation_action')
+    marker_bytes = release.GENERATION_MARKER_BYTES
+    scope = 'assistant_generation'
+    marker, owner, marker_digest, present = _pause_marker(rt, contract, release.GENERATION_MARKER,
+                                                          marker_bytes, scope)
     if action == 'status':
         return {'outcome': 'GENERATION_SUSPENDED' if present else 'GENERATION_NOT_SUSPENDED',
                 'in_flight_may_complete': True}
@@ -277,24 +314,68 @@ def generation_control(rt, contract, action):
                 'in_flight_may_complete': True}
     record = {'schema': 'R25_ASSISTANT_GENERATION_CONTROL_V1', 'phase': 'INTENT', 'action': action,
               'before_sha256': marker_digest if present else None, 'after_sha256': marker_digest if desired else None,
-              'at': datetime.now(timezone.utc).isoformat(), 'effective_uid': __import__('os').geteuid(),
+              'at': datetime.now(timezone.utc).isoformat(), 'effective_uid': os.geteuid(),
               'prior_record_sha256': rt.identity(path)['sha256'] if path.exists() else None}
     # Keep the previous record, including its exact provenance; never forge a reviewer.
     if path.exists():
-        folder = guard.STORE / 'generation-control-history'
-        rt.storage.mkdir_private(folder)
-        target = folder / (record['prior_record_sha256'] + '.json')
-        if not target.exists():
-            rt.storage.atomic_copy_file(path, target, record['prior_record_sha256'])
+        _archive_pause_record(rt, path, 'generation-control-history', record['prior_record_sha256'])
     rt.write(path, record)
-    if desired and not present:
-        rt.storage.atomic_write_bytes(marker, release.GENERATION_MARKER_BYTES, target_owner=owner, mode=0o600)
-    elif not desired and present:
-        rt.storage.remove_bound_file(marker, marker_digest, expected_owner=owner)
-    must(marker.exists() == desired, 'assistant_generation_state')
-    if desired:
-        rt.identity(marker, expected_sha256=marker_digest, expected_owner=owner, expected_mode=0o600)
+    _apply_pause_marker(rt, marker, marker_bytes, marker_digest, owner,
+                        desired=desired, present=present, scope=scope)
     record['phase'] = 'COMMITTED'
     rt.write(path, record)
     return {'outcome': 'GENERATION_SUSPENDED' if desired else 'GENERATION_RESUMED',
             'in_flight_may_complete': True}
+
+
+def critic_admission(rt, contract, action, expected_core_commit):
+    """Change only the private Core marker. Drain requires separate live checks."""
+    rt.require_lease()
+    rt.require_terminal_component_transactions()
+    must(action in ('status', 'suspend', 'resume'), 'critic_admission_action')
+    expected = guard.digest_value(expected_core_commit, 40)
+    current = rt.current()
+    must(current.commit_sha == expected, 'critic_admission_core_commit')
+    rt.verify_candidate(current)
+
+    scope = 'critic_admission'
+    marker_bytes = release.CRITIC_ADMISSION_MARKER_BYTES
+    marker, owner, marker_digest, present = _pause_marker(rt, contract, release.CRITIC_ADMISSION_MARKER,
+                                                          marker_bytes, scope)
+    desired = present if action == 'status' else action == 'suspend'
+    outcome = {'outcome': 'CRITIC_PAUSE_MARKER_PRESENT' if desired else 'CRITIC_PAUSE_MARKER_ABSENT',
+               'core_commit_sha': expected, 'in_flight_may_complete': True}
+    if action == 'status':
+        return outcome
+
+    path = guard.STORE / 'CRITIC_ADMISSION_CONTROL.json'
+    schema = 'R25_CRITIC_ADMISSION_CONTROL_V1'
+    must(not path.is_symlink(), 'critic_admission_journal_symlink')
+    digest = rt.identity(path)['sha256'] if path.exists() else None
+    previous = rt.storage.read_private_record(path, expected_sha256=digest) if digest is not None else None
+    if previous is not None:
+        must(previous.get('schema') == schema and previous.get('phase') in ('INTENT', 'COMMITTED'),
+             'critic_admission_journal')
+    after = marker_digest if desired else None
+    if previous is not None and previous['phase'] == 'INTENT':
+        must(previous.get('action') == action, 'critic_admission_intent_requires_same_action')
+        must(previous.get('core_release') == asdict(current), 'critic_admission_intent_core_release')
+        must(previous.get('before_sha256') == (None if desired else marker_digest) and
+             previous.get('after_sha256') == after, 'critic_admission_intent_marker')
+        record = previous
+    elif present == desired:
+        return outcome
+    else:
+        record = {'schema': schema, 'phase': 'INTENT', 'action': action, 'core_release': asdict(current),
+                  'before_sha256': marker_digest if present else None, 'after_sha256': after,
+                  'at': datetime.now(timezone.utc).isoformat(), 'effective_uid': os.geteuid(),
+                  'prior_record_sha256': digest}
+        if digest is not None:
+            _archive_pause_record(rt, path, 'critic-admission-control-history', digest)
+        digest = rt.storage.atomic_write_json(path, record, replace=digest is not None,
+                                              expected_existing_sha256=digest)['sha256']
+    _apply_pause_marker(rt, marker, marker_bytes, marker_digest, owner,
+                        desired=desired, present=present, scope=scope)
+    rt.storage.atomic_write_json(path, {**record, 'phase': 'COMMITTED'},
+                                 replace=True, expected_existing_sha256=digest)
+    return outcome
