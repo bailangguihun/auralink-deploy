@@ -435,9 +435,14 @@ def prepare_successor(rt, request_sha256):
     fields = {'schema', 'deploy', 'vmm', 'community', 'core', 'web', 'review_evidence_sha256'}
     optional = {'migration_target': 'V019', 'retrieval_profile': 'tavily-v1'}
     critic_key = 'critic_preflight_request_sha256'
-    guard.must(request['schema'] == SUCCESSOR_REQUEST and fields <= request.keys() <= fields | optional.keys() | {critic_key}
+    retained = 'retain_web' in request
+    guard.must(request['schema'] == SUCCESSOR_REQUEST and
+               fields <= request.keys() <= fields | optional.keys() | {critic_key, 'retain_web'}
                and all(request[key] == optional[key] for key in request.keys() & optional.keys()),
                'illustration_successor_request')
+    if retained:
+        guard.must(request['retain_web'] is True and request.keys() == fields | {'retain_web'},
+                   'illustration_retained_web_scope')
     review = guard.read_file(inputs/'review.json', expected=request['review_evidence_sha256'])
     guard.strict_json(review)
     with upgrade_lease(rt):
@@ -447,6 +452,7 @@ def prepare_successor(rt, request_sha256):
         old = rt.read(guard.STORE/'POLICY.json', old_sha)
         guard.must(guard.is_assistant_rollout(old), 'illustration_successor_predecessor')
         repeated = guard.is_assistant_rollout_successor(old)
+        guard.must(not retained or repeated, 'illustration_retained_web_predecessor')
         guard.policy()
         parent, prior_folder, phase = guard.load_assistant_rollout_approval(old)
         guard.must(phase == 'INSTALLED', 'illustration_successor_predecessor')
@@ -454,14 +460,19 @@ def prepare_successor(rt, request_sha256):
         current = rt.current()
         rt.verify_current(current)
         rt.require_no_active_work()
+        if retained:
+            guard.business_module(old).verify_compatibility(old, rt.query, require_committed_schema=True)
         bundle, files, vmm, community = successor_archives(rt, request, parent)
         candidate = core_candidate(rt, request['core'], old)
         parent_web = parent['successor']['web'] if repeated else parent['assistant_rollout']
         web_commit = parent_web['commit_sha' if repeated else 'web_commit']
-        guard.must(request['web']['commit_sha'] != web_commit, 'illustration_successor_requires_new_web')
+        guard.must(retained or request['web']['commit_sha'] != web_commit, 'illustration_successor_requires_new_web')
         pointers = controller._pointer_paths()
         evidence = successor_commit_evidence(rt, pointers)
         evidence.update(candidate=candidate, web=request['web'])
+        if retained:
+            core_active = rt.read(pointers['core_active_sha256'])
+            evidence['retained_web'] = {'core_transaction_id': guard.digest_value(core_active.get('transaction_id'), 32)}
         if 'migration_target' in request:
             release = guard.source_module(bundle/'assistant_release.py', 'catalog_admin_release',
                                           files['assistant_release.py'])
@@ -483,7 +494,7 @@ def prepare_successor(rt, request_sha256):
                                             parent['successor'].get('ai_snapshot_core', parent['current_release']))
         controller.validate_successor(evidence)
         frontend = guard.frontend_digests()
-        controller.verify_successor_web_preimage(frontend, evidence['web'])
+        controller.verify_successor_web_preimage(frontend, evidence['web'], retained=retained)
         rollout = {
             **{name: rt.identity(path)['sha256'] for name, path in pointers.items()},
             'core_candidate_manifest_sha256': request['core']['manifest_sha256'],
