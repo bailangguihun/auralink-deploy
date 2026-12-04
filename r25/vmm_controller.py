@@ -3410,23 +3410,52 @@ def assistant_rollout_successor_history(rt, ancestry):
     must(target not in history, 'illustration_successor_publisher_history_overlap')
     read(archived, rt.private, expected=wanted)
     history[target] = (archived, rt.private, wanted)
-    # The V019 successor replaces the migration validator. The earlier
-    # Reference proof still needs the exact preimage saved at that transition.
-    name = 'assistant_release.py'
-    target, owner, mode = targets[name]
-    for successor, successor_folder in ancestry[:-1]:
-        entry = successor['files'].get(name)
-        migrations = successor.get('successor', {}).get('migrations')
-        if entry is None and migrations is None:
-            continue
-        must(type(entry) is dict and set(entry) == {'before_sha256','after_sha256'} and
-             type(migrations) is list and len(migrations) == 19 and migrations[-1]['version'] == 'V019' and
-             target not in history, 'illustration_successor_migration_history_binding')
-        archived = successor_folder/'before'/name
-        wanted = digest(entry['before_sha256'])
-        read(archived, rt.private, expected=wanted)
-        read(target, owner, mode, expected=digest(entry['after_sha256']))
-        history[target] = (archived, rt.private, wanted)
+    # The Reference proof uses the preimage from the first approved change.
+    # Check every subsequent preimage against the previous revision before
+    # using that archive in place of the current, separately verified file.
+    modules = {'assistant_release.py', 'assistant_backup.py', 'assistant_runtime.py'}
+    validator = {'assistant_release.py'}
+    latest = {}
+    migration_seen = False
+    for successor, successor_folder in reversed(ancestry[:-1]):
+        proof = successor.get('successor', {})
+        files = successor['files']
+        changed = modules & files.keys()
+        reason = 'illustration_successor_migration_history_binding'
+        if 'retained_web' in proof:
+            retained = proof['retained_web']
+            reason = 'illustration_retained_web_module_history_binding'
+            must(type(retained) is dict and retained.keys() == {'core_transaction_id'} and
+                 'migrations' not in proof and changed == modules, reason)
+            digest(retained['core_transaction_id'], 32)
+        elif 'migrations' in proof:
+            migrations = proof['migrations']
+            must(not migration_seen and changed == validator and type(migrations) is list and
+                 len(migrations) == 19 and type(migrations[-1]) is dict and
+                 migrations[-1].get('version') == 'V019', reason)
+            migration_seen = True
+        else:
+            if changed - validator:
+                reason = 'illustration_retained_web_module_history_binding'
+            must(not changed, reason)
+
+        for name in sorted(changed):
+            entry = files[name]
+            must(type(entry) is dict and entry.keys() == {'before_sha256', 'after_sha256'}, reason)
+            before = digest(entry['before_sha256'])
+            target = targets[name][0]
+            archived = successor_folder / 'before' / name
+            if name in latest:
+                must(before == latest[name], 'illustration_retained_web_module_history_chain')
+            else:
+                must(target not in history, reason)
+                history[target] = (archived, rt.private, before)
+            read(archived, rt.private, expected=before)
+            latest[name] = digest(entry['after_sha256'])
+
+    for name, after in latest.items():
+        target, owner, mode = targets[name]
+        read(target, owner, mode, expected=after)
     return history
 
 

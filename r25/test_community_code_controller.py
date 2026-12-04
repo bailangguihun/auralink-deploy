@@ -298,6 +298,56 @@ def verify_assistant_rollout_core(value, approval, folder, *, preserve_only=Fals
             with self.assertRaisesRegex(v.Refused, 'file_digest'):
                 v.assistant_rollout_successor_history(self.rt, ancestry)
 
+    def test_retained_web_successors_authenticate_modules_and_preserve_oldest_reference_bytes(self):
+        _, _, original, original_folder, _ = self.install_historical_overlay()
+        targets = v.publication_targets(self.rt)
+        modules = ('assistant_release.py', 'assistant_backup.py', 'assistant_runtime.py')
+        original_bytes = {name: targets[name][0].read_bytes() for name in modules}
+
+        def transition(directory_name, names, proof):
+            folder = original_folder.parent / directory_name
+            files = {}
+            for name in names:
+                live = targets[name][0]
+                before = live.read_bytes()
+                after = f'# Reviewed {directory_name[0]} revision of {name}\n'.encode()
+                self.put(folder / 'before' / name, before)
+                self.put(live, after)
+                files[name] = {'before_sha256': v.sha(before), 'after_sha256': v.sha(after)}
+            return ({'files': files, 'successor': proof}, folder)
+
+        migration = transition('c' * 64, ('core_publish.py', 'assistant_release.py'),
+                               {'migrations': [{'version': f'V{version:03d}'} for version in range(1, 20)]})
+        first = transition('d' * 64, modules, {'retained_web': {'core_transaction_id': 'a' * 32}})
+        latest = transition('e' * 64, modules, {'retained_web': {'core_transaction_id': 'b' * 32}})
+        ancestry = [latest, first, migration, (original, original_folder)]
+        with self.rt.lease():
+            history = v.assistant_rollout_successor_history(self.rt, ancestry)
+            v.verify_code_controller(self.rt, self.plan, self.folder, 'after', runtime=True,
+                                     historical=history, read_archived_jar=core_guard.read_file)
+            for name in modules:
+                self.assertEqual(v.proof_read(history, *targets[name]), original_bytes[name])
+                oldest = migration if name == 'assistant_release.py' else first
+                self.assertEqual(history[targets[name][0]][0], oldest[1] / 'before' / name)
+
+            validator = targets['assistant_release.py'][0]
+            current = validator.read_bytes()
+            self.put(validator, b'Unreviewed live validator')
+            with self.assertRaisesRegex(v.Refused, 'file_digest'):
+                v.assistant_rollout_successor_history(self.rt, ancestry)
+            self.put(validator, current)
+
+            broken = deepcopy(latest[0])
+            broken['files']['assistant_backup.py']['before_sha256'] = v.sha(b'Another source preimage')
+            self.put(latest[1] / 'before/assistant_backup.py', b'Another source preimage')
+            with self.assertRaisesRegex(v.Refused, 'retained_web_module_history_chain'):
+                v.assistant_rollout_successor_history(self.rt, [(broken, latest[1]), *ancestry[1:]])
+
+            unreviewed = deepcopy(first[0])
+            del unreviewed['successor']['retained_web']
+            with self.assertRaisesRegex(v.Refused, 'retained_web_module_history_binding'):
+                v.assistant_rollout_successor_history(self.rt, [latest, (unreviewed, first[1]), *ancestry[2:]])
+
     def test_rollout_rejects_drift_in_archived_core_or_old_code_plan(self):
         policy,handoff,_,folder,archive = self.install_historical_overlay()
         code_marker = self.rt.store/'COMMUNITY_CODE_PUBLICATION_ACTIVE.json'

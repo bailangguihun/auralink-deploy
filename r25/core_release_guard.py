@@ -611,6 +611,7 @@ def load_assistant_rollout_ancestry(approval, *, read=None):
              'illustration_successor_controller_parent')
         ancestry.append((parent, folder))
         if not repeated:
+            must('retained_web' not in proof, 'illustration_retained_web_requires_successor')
             must(rollout['web_commit'] == original['web_commit'], 'illustration_successor_web_parent')
             return ancestry
 
@@ -631,8 +632,11 @@ def load_assistant_rollout_ancestry(approval, *, read=None):
                      for key in ('commit_sha', 'artifact_sha256')),
                  'illustration_successor_critic_parent')
         web = prior_proof['web']
-        must(child['frontend'] == {key: web[key] for key in ('selection_sha256', 'reference_sha256')} and
-             rollout['web_commit'] == web['commit_sha'], 'illustration_successor_web_parent')
+        must(rollout['web_commit'] == web['commit_sha'], 'illustration_successor_web_parent')
+        if 'retained_web' in proof:
+            _verify_retained_web_parent(child, parent, read)
+        else:
+            must(child['frontend'] == _web_pair(web), 'illustration_successor_web_parent')
         child = parent
 
 
@@ -703,6 +707,56 @@ def verify_rollout_web_receipt(stage, state, before, after, *, paths, artifact=N
             read_file(stage / (side + '.' + name), expected=hashes[name + '_sha256'])
 
 
+def _web_pair(value):
+    return {key: value[key] for key in ('selection_sha256', 'reference_sha256')}
+
+
+def verify_retained_web_receipt(frontend, web):
+    """Verify the exact previously committed artifact and its archived selection pair."""
+    stamp = web.get('receipt_stamp')
+    must(type(stamp) is str and re.fullmatch(r'[1-9][0-9]{17,19}', stamp), 'illustration_retained_web_receipt')
+    must(frontend == _web_pair(web), 'illustration_retained_web_pair')
+    stage = LOCK.parent / f'frontend-selection-transition-{stamp}'
+    state = private_record(stage / 'state.json', digest_value(web['receipt_sha256']))
+    commit = digest_value(web['commit_sha'], 40)
+    must(state.get('state') == 'COMMITTED' and state.get('expected_commit') == commit,
+         'illustration_retained_web_receipt')
+    previous = {f'{name}_sha256': digest_value(state.get(f'old_{name}_sha')) for name in ('selection', 'reference')}
+    must(previous != frontend, 'illustration_retained_web_receipt')
+    verify_rollout_web_receipt(stage, state, previous, frontend, paths=frontend_paths(), artifact=web)
+    selected = _verify_web_selection_pair(stage / 'new.selection', stage / 'new.reference',
+                                          commit, frontend['selection_sha256'])
+    must(selected['build_id'] == web['build_id'], 'illustration_successor_web_artifact')
+
+
+def _verify_retained_web_parent(child, parent, read):
+    proof = child['successor']
+    retained = proof['retained_web']
+    must(type(retained) is dict and retained.keys() == {'core_transaction_id'},
+         'illustration_retained_web_core')
+    tx = digest_value(retained['core_transaction_id'], 32)
+    journal = read(STORE / 'transactions' / tx / 'journal.json', digest_value(proof['core_journal_sha256']))
+    prior = parent['successor']
+    core = child['current_release']
+    history = journal.get('history')
+    must(journal.get('schema') == 'R25_CORE_TRANSACTION_V1' and
+         journal.get('transaction_id') == journal.get('snapshot_id') == tx and
+         journal.get('phase') == 'COMMITTED' and journal.get('candidate') == core and
+         all(core[key] == prior['candidate'][key] for key in ('commit_sha', 'artifact_sha256')) and
+         type(history) is list and history and type(history[-1]) is dict and history[-1].get('phase') == 'COMMITTED' and
+         type(history[-1].get('at_unix')) is int and history[-1]['at_unix'] > 0, 'illustration_retained_web_core')
+    frontend, web = child['frontend'], proof['web']
+    verify_retained_web_receipt(frontend, web)
+    parent_retained, anchor = 'retained_web' in prior, prior['web']
+    if parent_retained and web == anchor:
+        return
+    commit = _verify_independent_web_history(
+        frontend, parent['frontend'], anchor, history[-1]['at_unix'],
+        through=int(web['receipt_stamp']), retained=parent_retained,
+    )
+    must(commit == web['commit_sha'], 'illustration_retained_web_parent')
+
+
 def verify_assistant_rollout_web(value, approval):
     commit = digest_value(approval['assistant_rollout']['web_commit'], 40)
     core = private_record(STORE / 'CURRENT.json')
@@ -732,20 +786,27 @@ def frontend_digests():
 def verify_assistant_rollout_successor_web(value, approval, core_at):
     observed = frontend_digests()
     before = approval['frontend']
-    after = approval['successor']['web']
+    proof = approval['successor']
+    after = proof['web']
+    retained = 'retained_web' in proof
+    if retained:
+        must(before == _web_pair(after), 'illustration_retained_web_pair')
     if observed == before:
-        commit = approval['assistant_rollout']['web_commit']
+        commit = after['commit_sha'] if retained else approval['assistant_rollout']['web_commit']
     else:
         must(core_at is not None, 'illustration_successor_web_core_not_committed')
-        commit = _verify_independent_web_history(observed, before, after, core_at)
+        commit = _verify_independent_web_history(observed, before, after, core_at, retained=retained)
     return _verify_rollout_live_web(value, digest_value(commit, 40), observed['selection_sha256'])
 
 
-def _verify_independent_web_history(observed, before, anchor, core_at):
-    """Prove the current pair descends from the exact reviewed Web transition."""
+def _verify_independent_web_history(observed, before, anchor, core_at, *, through=None, retained=False):
+    """Prove the pair descends from a reviewed switch or an unchanged approved Web anchor."""
     paths = frontend_paths()
     current_commit = None
+    anchor_pair = _web_pair(anchor)
     for stage in _web_transition_stages(core_at):
+        if through is not None and int(stage.name.rsplit('-', 1)[-1]) > through:
+            continue
         state = private_record(stage / 'state.json')
         if state.get('state') == 'BASELINE_RETAINED':
             continue
@@ -755,7 +816,7 @@ def _verify_independent_web_history(observed, before, anchor, core_at):
         previous = {name + '_sha256': digest_value(state.get('old_' + name + '_sha'))
                     for name in ('selection', 'reference')}
         commit = digest_value(state.get('expected_commit'), 40)
-        if previous == before and all(anchor[key] == digest for key, digest in observed.items()):
+        if not retained and previous == before and anchor_pair == observed:
             must(commit == anchor['commit_sha'], 'illustration_successor_web_anchor')
             verify_rollout_web_receipt(stage, state, before, anchor, paths=paths, artifact=anchor)
             return current_commit or commit
@@ -772,6 +833,8 @@ def _verify_independent_web_history(observed, before, anchor, core_at):
         must(selected['build_id'] == build, 'illustration_successor_web_artifact')
         current_commit = current_commit or commit
         observed = previous
+        if retained and observed == anchor_pair:
+            return current_commit
     raise Refused('illustration_successor_web_pair')
 
 
@@ -816,7 +879,8 @@ def require_independent_web_publication(lease_fd):
     selected = verify_assistant_rollout_core(value, approval, folder, preserve_only=True)
     core_at = _successor_core_committed_at(selected, approval)
     must(core_at is not None, 'illustration_successor_web_core_not_committed')
-    must(frontend_digests() != approval['frontend'], 'independent_web_reviewed_anchor_not_live')
+    must('retained_web' in approval['successor'] or frontend_digests() != approval['frontend'],
+         'independent_web_reviewed_anchor_not_live')
     verify_assistant_rollout_successor_web(value, approval, core_at)
 
 

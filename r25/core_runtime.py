@@ -20,7 +20,10 @@ import sys
 import time
 
 import core_release_guard as guard
-from core_acceptance import IDLE_SQL, verify_http, verify_knowledge_http, authenticated_request, verify_gallery_followup_http, verify_managed_vmm_closed_http
+from core_acceptance import (
+    IDLE_SQL, authenticated_request, json_response, verify_gallery_followup_http, verify_http,
+    verify_knowledge_http, verify_managed_vmm_closed_http,
+)
 from publisher_transaction import Release, RecoveryPlan, Refused
 from r25_storage import R25Storage
 
@@ -68,6 +71,14 @@ def replace_env(raw, updates):
         key = line.split('=', 1)[0]
         lines.append(key + '=' + updates[key] if key in updates else line)
     return ('\n'.join(lines) + '\n').encode()
+
+
+def _retained_web_phase(value):
+    if guard.is_assistant_rollout_successor(value):
+        approval, _, phase = guard.load_assistant_rollout_approval(value)
+        if 'retained_web' in approval['successor']:
+            return phase
+    return None
 
 
 class CoreRuntime:
@@ -206,7 +217,12 @@ class CoreRuntime:
         value = guard.policy()
         if value.get('schema') == guard.BUSINESS_POLICY_SCHEMA:
             module = guard.business_module(value)
-            module.verify_compatibility(value, self.query)
+            requirements = {}
+            phase = _retained_web_phase(value)
+            if phase is not None:
+                must(phase == 'INSTALLED', 'retained_web_controller_not_installed')
+                requirements['require_committed_schema'] = True
+            module.verify_compatibility(value, self.query, **requirements)
             if target.artifact_sha256 == value['upgrade']['candidate']['artifact_sha256']:
                 module.verify_assets(value)
             return
@@ -304,19 +320,24 @@ class CoreRuntime:
             token = token_record.get('bearer')
             # This is an existing separately provisioned acceptance session, not
             # login/token issuance. Invalid/expired credentials fail acceptance.
+            get_authenticated = authenticated_request(token)
             receipt['knowledge'] = verify_knowledge_http(
-                self.query, value, get_authenticated=authenticated_request(token))
+                self.query, value, get_authenticated=get_authenticated)
+            if _retained_web_phase(value) is not None:
+                admin = json_response('/api/v1/admin/session', get=get_authenticated)
+                must(admin.get('role') == 'ROLE_ADMIN', 'retained_web_admin_session')
+                receipt['admin_session'] = {'http_status': 200}
             if (value['upgrade'].get('capability')=='assistant-v1' and
                     release.artifact_sha256==value['upgrade']['candidate']['artifact_sha256']):
                 path=ROOT/'operations/r25-publisher/assistant_acceptance.py'
                 module=guard.source_module(path,'r25_bound_assistant_acceptance',guard.read_file(path,expected=value['runtime_modules']['assistant_acceptance.py']))
-                receipt['assistant']=module.verify_assistant_http(value,get_authenticated=authenticated_request(token))
+                receipt['assistant']=module.verify_assistant_http(value,get_authenticated=get_authenticated)
                 if 'core_followup' in value['upgrade']:
                     must(value['upgrade']['core_followup'].get('acceptance') in {'gallery-daily-v1','managed-vmm-closed-v1'},
                          'core_followup_http_contract')
-                    receipt['gallery_daily'] = verify_gallery_followup_http(get_authenticated=authenticated_request(token))
+                    receipt['gallery_daily'] = verify_gallery_followup_http(get_authenticated=get_authenticated)
                     if value['upgrade']['core_followup']['acceptance']=='managed-vmm-closed-v1':
-                        receipt['managed_vmm']=verify_managed_vmm_closed_http(get_authenticated=authenticated_request(token))
+                        receipt['managed_vmm']=verify_managed_vmm_closed_http(get_authenticated=get_authenticated)
         return receipt
 
     def snapshot(self, current, candidate):

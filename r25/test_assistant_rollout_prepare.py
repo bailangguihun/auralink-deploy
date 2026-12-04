@@ -83,6 +83,38 @@ class FormalInputs(unittest.TestCase):
                 self.assertEqual(tuple(files), expected)
 
 
+class RetainedWebRequest(unittest.TestCase):
+    def test_scope_refuses_other_component_changes_before_reading_review(self):
+        for extra in ({'migration_target': 'V019'}, {'retrieval_profile': 'tavily-v1'},
+                      {'critic_preflight_request_sha256': '1'*64}, {'retain_web': 1}):
+            with self.subTest(extra=extra):
+                request = dict(schema=prepare.SUCCESSOR_REQUEST, deploy={}, vmm={}, community={}, core={},
+                               web={}, review_evidence_sha256='2'*64, retain_web=True)
+                request.update(extra)
+                runtime = Mock()
+                runtime.read.return_value = request
+                with self.assertRaisesRegex(guard.Refused, 'illustration_retained_web_scope'):
+                    prepare.prepare_successor(runtime, '3'*64)
+                runtime.identity.assert_not_called()
+                runtime.storage.assert_not_called()
+
+    def test_explicit_retained_mode_requires_an_installed_successor_predecessor(self):
+        runtime = Mock()
+        request = dict(schema=prepare.SUCCESSOR_REQUEST, deploy={}, vmm={}, community={}, core={},
+                       web={}, review_evidence_sha256='2'*64, retain_web=True)
+        old = {'upgrade': {'core_followup': {'schema': guard.ASSISTANT_ILLUSTRATION_CORE_SCHEMA}}}
+        runtime.read.side_effect = [request, old]
+        runtime.identity.return_value = {'sha256': '4'*64}
+        with patch.object(prepare, 'upgrade_lease', return_value=nullcontext()), \
+             patch.object(prepare.assistant_backup, 'require_terminal'), \
+             patch.object(guard, 'read_file', return_value=b'{}'), \
+             patch.object(guard, 'load_assistant_rollout_approval') as approval:
+            with self.assertRaisesRegex(guard.Refused, 'illustration_retained_web_predecessor'):
+                prepare.prepare_successor(runtime, '3'*64)
+        approval.assert_not_called()
+        runtime.storage.assert_not_called()
+
+
 class CriticSuccessorPreflight(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
