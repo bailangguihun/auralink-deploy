@@ -368,7 +368,8 @@ def inspect_critic_successor(rt, request_sha256, *, lease_held=False):
                                       current_ai['record_sha256'])
         old_files = guard._rollout_ai_inventory(record, current_ai, ai_policy, ai_policy_sha)
         incoming = ai_publish.incoming_path(candidate['commit'], candidate['run_id'], candidate['run_attempt'])
-        manifest = rt.read(incoming/ai_release_candidate.MANIFEST, guard.digest_value(candidate['manifest_sha256']))
+        manifest = ai_publish.AIRuntime().read(
+            incoming/ai_release_candidate.MANIFEST, guard.digest_value(candidate['manifest_sha256']))
         archive = guard.read_file(incoming/ai_release_candidate.ARCHIVE,
                                   expected=guard.digest_value(candidate['archive_sha256']),
                                   limit=ai_release_candidate.MAX_ARCHIVE)
