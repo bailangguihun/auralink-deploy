@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import importlib.util
 from contextlib import nullcontext
+import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import ai_runtime
 import assistant_rollout_prepare as prepare
 import core_release_guard as guard
 from publisher_transaction import Release
+from r25_storage import R25Storage
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,6 +85,18 @@ class FormalInputs(unittest.TestCase):
 
 class CriticSuccessorPreflight(unittest.TestCase):
     def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        folder = Path(tmp.name)
+        owner = folder.stat()
+        self.core_store = folder / 'core-publications'
+        self.ai_incoming = folder / 'ai-release-incoming'
+        for root in (self.core_store, self.ai_incoming):
+            root.mkdir(mode=0o700)
+        core_storage = R25Storage([str(self.core_store)], owner_uid=owner.st_uid, owner_gid=owner.st_gid)
+        with patch.object(ai_runtime, 'CoreRuntime'):
+            self.ai_runtime = ai_runtime.AIRuntime()
+        self.ai_runtime.storage = R25Storage([str(self.ai_incoming)], owner_uid=owner.st_uid, owner_gid=owner.st_gid)
         self.core = Release('1'*40, '1'*64, '2'*64)
         self.ai = {'commit_sha': '2'*40, 'source_tree_sha256': '3'*64, 'record_sha256': '4'*64}
         self.candidate = {'commit': '3'*40, 'run_id': '123', 'run_attempt': '1',
@@ -95,15 +110,34 @@ class CriticSuccessorPreflight(unittest.TestCase):
                          'source_tree_sha256': '7'*64,
                          'files': [self.old_files[self.guide], dict(self.old_files[self.critic], sha256='b'*64)]}
         self.runtime = Mock()
-        self.runtime.read.side_effect = [self.request, self.manifest]
+        self.runtime.read.side_effect = core_storage.read_private_record
         self.runtime.current.return_value = self.core
         self.runtime.identity.return_value = {'sha256': 'c'*64}
 
     def inspect(self):
+        manifest = json.dumps(self.manifest).encode()
+        self.candidate['manifest_sha256'] = prepare.sha(manifest)
+        request = json.dumps(self.request).encode()
+        request_sha = prepare.sha(request)
+        request_dir = self.core_store / 'assistant-critic-preflight-requests'
+        request_dir.mkdir(mode=0o700)
+        (request_dir / request_sha).mkdir(mode=0o700)
+        request_path = request_dir / request_sha / 'request.json'
+        request_path.write_bytes(request)
+        request_path.chmod(0o600)
+        incoming = self.ai_incoming / '-'.join(self.candidate[key] for key in ('commit', 'run_id', 'run_attempt'))
+        incoming.mkdir(mode=0o700)
+        manifest_path = incoming / prepare.ai_release_candidate.MANIFEST
+        manifest_path.write_bytes(manifest)
+        manifest_path.chmod(0o600)
+
         value = {'upgrade': {'core_followup': {'schema': guard.ASSISTANT_ILLUSTRATION_SUCCESSOR_SCHEMA,
                                                 'ai_policy_sha256': 'd'*64, 'ai_configuration_sha256': 'e'*64}}}
         approval = {'operational': {'policy': {'after_sha256': 'f'*64}}}
         with patch.object(prepare, 'upgrade_lease', return_value=nullcontext()), \
+                patch.object(guard, 'STORE', self.core_store), \
+                patch.object(prepare.ai_publish, 'INCOMING', self.ai_incoming), \
+                patch.object(prepare.ai_publish, 'AIRuntime', return_value=self.ai_runtime), \
                 patch.object(guard, 'policy', return_value=value), \
                 patch.object(guard, 'load_assistant_rollout_approval',
                              return_value=(approval, Path('0'*64), 'INSTALLED')), \
@@ -113,7 +147,7 @@ class CriticSuccessorPreflight(unittest.TestCase):
                 patch.object(guard, 'read_file', return_value=b'archive'), \
                 patch.object(guard, 'frontend_digests', return_value={}), \
                 patch.object(prepare.ai_release_candidate, 'verify', return_value=self.manifest):
-            return prepare.inspect_critic_successor(self.runtime, '0'*64)
+            return prepare.inspect_critic_successor(self.runtime, request_sha)
 
     def test_exports_read_only_evidence_for_exact_critic_candidate(self):
         result = self.inspect()
