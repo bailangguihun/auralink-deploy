@@ -1,24 +1,18 @@
 # 协作与验证
 
-本仓库管理部署配置和跨仓库协作说明。先从最新 `main` 创建功能分支，完成修改后向 `main` 提交 Pull Request。代码审查及 CI 通过后合并；阶段成果通过本仓库 `main` 到 `release` 的 Pull Request 汇总。请勿把真实凭据或运行数据提交到 Git。
-
-## 当前适用范围
-
-当前 `docker-compose.yml` 仍是旧 Docker 模板：Core API 使用 SQLite，容器端口为 5000，Web 容器端口为 3000。这与现有 R25 PostgreSQL 生产运行方式不同。`.env.example` 中的镜像与目录也只是模板配置，不能据此判断当前服务器的实际版本或路径。
-
-CI 检查 Shell 语法、Compose 配置以及 R25 发布事务的故障恢复测试。旧 Compose 服务均要求 `legacy` profile；CI 还验证 `scripts/start.sh` 在没有 `--legacy` 参数时退出 64。CI 不拉取镜像、不启动容器、不停止服务，也不切换 R25。R25 接通工作及跨组件发布要求见 [协作说明](docs/collaboration.md)。配置与事务测试通过不代表生产部署通过。
+从[任务与工作流入口](README.md)确认涉及的组件和生产影响。跨仓库的分支、合并权限、发布顺序与版本记录见[四仓协作说明](docs/collaboration.md)。请勿把真实凭据或运行数据提交到 Git。
 
 ## 提交步骤
 
-1. 更新本地 `main`，新建 `feat/`、`fix/`、`docs/` 或 `codex/` 分支。
+1. 先检查当前分支、工作树和未提交内容。从核实过的远端最新 `main` 新建 `feat/`、`fix/`、`docs/` 或 `codex/` 分支。
 2. 一次 PR 处理一个明确问题。跨仓库改动应在描述中关联其他 PR，并注明依赖顺序。
 3. 使用示例环境文件执行下列配置验证。只运行验证命令，不执行启动或停止脚本。
 4. 按 PR 模板填写实际验证结果，再向 `main` 提交。
-5. 由负责人审核，CI 通过后合并。需要发布阶段成果时，单独提交 `main` 到 `release` 的 PR。
+5. 核实 PR 当前提交、必需检查与审查讨论，由有合并权限的账号合入。需要发布时单独提交同仓库 `main` 到 `release` 的 PR。
 
 ## 本地验证
 
-需要 Bash、Docker CLI 和支持 GPU `gpus` 字段的 Docker Compose 插件。`config --quiet` 只验证配置，不需要启动 Docker 服务或容器。必须验证基础文件和 GPU 合并后的文件；缺少 Compose 时应先安装，不能把跳过当成通过。
+配置检查需要 Bash、Docker CLI 和支持 GPU `gpus` 字段的 Docker Compose 插件。R25 测试参考 CI 的 Linux、Python 3.11 和 Node.js 22 环境。社区用例依赖 Linux pidfd 接口，见[解释器检查](README.md#本地验证)。独立数据库演练还需 PostgreSQL 16 工具。`config --quiet` 只验证配置，不需要启动 Docker 服务或容器。必须验证基础文件和 GPU 合并后的文件；缺少 Compose 时应先安装，不能把跳过当成通过。
 
 ```bash
 set -Eeuo pipefail
@@ -33,11 +27,14 @@ docker compose --env-file "$temporary_dir/.env" \
   --profile legacy -f docker-compose.yml config --quiet
 docker compose --env-file "$temporary_dir/.env" \
   --profile legacy -f docker-compose.yml -f docker-compose.gpu.yml config --quiet
-python -m unittest discover -s r25 -p 'test_*.py' -v
+"${PYTHON:-python3}" -B -m unittest discover -s r25 -p 'test_*.py' -v
 ```
 
-这里使用的是示例值，临时文件在退出时删除。CI 不读取生产环境文件，也不输出展开后的环境变量值。仓库原有 `scripts/validate.sh` 在工具缺失时可能跳过部分检查，因此本次 CI 直接调用上述强制检查。
+本地命令使用临时示例配置并串行运行 R25 测试。[快速脚本](scripts/validate.sh)只做基础 Compose 或 YAML 检查，工具缺失时可能跳过。不要用它代替上面的验证。
 
-## 仓库规则需要单独配置
+## 如何读 CI 结果
 
-`CODEOWNERS` 指定 `@Hang-666-star` 为负责人，但文件本身不会强制审核。仓库管理员还需启用 main/release 的 PR 审核规则、Code Owner 审核和必需状态检查。建议 `main` 要求 `Validate deployment configuration`；`release` 还要要求 `Verify main-to-release promotion`。禁止直接推送、强制推送和删除这两个分支。管理员绕过规则的能力需要单独评估，不能当作已实现的“仅本人 PR 免审”。
+- [配置 CI](.github/workflows/ci.yml) 另查默认服务为空、所有服务要求 `legacy`、未传 `--legacy` 的启动脚本退出 64。CI 不启用旧容器。
+- R25 在四个分片上运行。[汇总器](scripts/r25_test_shards.py)核对测试发现清单和执行记录，接受 `success`、`skipped` 和 `expected_failure`。报告结果时区分这三类，跳过原因见各分片的 `report.json`。
+- `Validate deployment configuration` 汇总分片、Studio 迁移和社区 Reference 迁移。社区 Host 与进程生命周期另有独立 job。演练使用固定的 Core 提交，检查新候选包时要另核对来源和文件清单。
+- 修改[社区包接收器](r25/community_bundle.py)时，按 [Core 候选包联测](https://github.com/bailangguihun/auralink-core-api/blob/main/CONTRIBUTING.md#社区候选包与-deploy-联测)在目标 Core 工作树传入待验证的 Deploy 完整提交。联测读取 Git 中的接收器，工作树中尚未提交的编辑不会生效。接收清单继续由 Deploy 独立维护。

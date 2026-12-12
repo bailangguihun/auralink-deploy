@@ -1,27 +1,25 @@
-# AuraLink 四仓库协作与发布
+# ArtLIVE 四仓库协作与发布
 
 ## 职责与分支
 
-| 仓库 | 职责 | 日常集成 | 阶段发布 |
-| --- | --- | --- | --- |
-| `auralink-web` | 前端页面与交互 | 功能分支 → PR → `main` | `main` → PR → `release` |
-| `auralink-core-api` | Core API、业务逻辑与目录数据接口 | 功能分支 → PR → `main` | `main` → PR → `release` |
-| `auralink-ai-service` | AI 服务代码与服务契约 | 功能分支 → PR → `main` | `main` → PR → `release` |
-| `auralink-deploy` | 部署配置、版本记录与发布流程 | 功能分支 → PR → `main` | `main` → PR → `release` |
+四个仓库各有独立的 Git 历史、`origin` 和工作流。日常变更从最新 `main` 建分支，通过 PR 合入 `main`。发布另提同仓库 `main` → `release` PR。以实际分支、规则集、部署环境和本次运行记录核验执行状态。
 
-每个仓库有独立的本地目录、Git 历史及 `origin`。同事在自己的功能分支工作，通过 PR 把已验证成果汇入 `main`。`main` 是协作集成点；`release` 表示已选定的阶段版本。四仓库采用相同分支模式，不要求搬进一个仓库。
-
-上表是四仓库共同采用的目标流程。是否已经强制执行，必须以各仓库实际分支、ruleset、状态检查、部署环境和成功运行记录为准。添加文件不会自动创建远端分支、配置规则或接通生产部署。
+| 仓库 | `release` 更新后查哪里 | 生产影响 |
+| --- | --- | --- |
+| [Web](https://github.com/bailangguihun/auralink-web) | [前端部署](https://github.com/bailangguihun/auralink-web/blob/main/.github/workflows/deploy.yml) | `R25_WEB_ARTIFACT_DEPLOY_ENABLED` 为 `true` 时先打包再发布，否则走原远端部署入口。两条路径都可能切换生产 |
+| [Core API](https://github.com/bailangguihun/auralink-core-api) | [Java 候选与发布](https://github.com/bailangguihun/auralink-core-api/blob/main/.github/workflows/deploy.yml) · [社区 Node 包](https://github.com/bailangguihun/auralink-core-api/blob/main/.github/workflows/community-package.yml) | Java 发布需该仓库的 `R25_DEPLOY_ENABLED=true`。社区工作流只打包，迁移与激活另走受管流程 |
+| [AI Service](https://github.com/bailangguihun/auralink-ai-service) | [Guide 与 Critic 候选](https://github.com/bailangguihun/auralink-ai-service/blob/main/.github/workflows/release-candidate.yml) | 该仓库的 `R25_DEPLOY_ENABLED=true` 时可调用已安装的 AI 发布器，否则只保留候选 |
+| [Deploy](https://github.com/bailangguihun/auralink-deploy) | [工作流清单](../README.md) | `release` 只打包控制器及扩展。助手备份独立触发，可在满足条件时连接生产并写入 |
 
 ## 从需求到合并
 
 1. 认领任务，说明涉及哪个仓库及接口依赖。需要跨仓库修改时互相链接 PR。
 2. 从对应仓库最新 `main` 创建功能分支；运行该仓库自己的检查。
 3. 向 `main` 提 PR，写明具体行为变化和验证证据。界面变化附截图，接口变化说明兼容性。
-4. 负责人审核、必需 CI 通过后合并。`CODEOWNERS` 必须配合规则设置才能要求负责人审核。
+4. 协作者可提交功能分支和发起 PR。按项目协作约定，仅 `bailangguihun` 通过 PR 合入 `main` 和 `release`。合并前核实账号、PR 最新 SHA、必需检查与审查讨论。
 5. 阶段成果准备好后，提交同仓库 `main` 到 `release` 的 PR。来源检查应同时验证分支名和来源仓库。
 
-CI 验证与部署授权是两个环节：允许同事提交代码不等于允许任意代码直接进入生产。对 `main`、`release` 禁止直接推送和强制推送，并设置必需审核与检查；生产环境审批按实际团队安排配置。不同仓库的 workflow 名称与所需工具可以不同。
+禁止直接推送、强推或删除 `main` 和 `release`。本仓库的 [CODEOWNERS](../.github/CODEOWNERS) 指定 `@Hang-666-star` 为审查人，自动邀请不决定合并权限或必需批准数。合并时核对 GitHub 生效规则。发布晋级另查 `Verify main-to-release promotion`，生产审批按该次运行的环境配置核实。
 
 ## 记录跨组件版本
 
@@ -41,19 +39,13 @@ CI 验证与部署授权是两个环节：允许同事提交代码不等于允�
 
 接口变更优先保持旧前端和旧后端的短期兼容；无法兼容时，在发布 PR 中明确协调步骤及验证窗口。数据导入属于独立的数据操作，不能因为代码合并到 `release` 就默认执行或认定完成。
 
-## 本仓库与 R25 的接通边界
+## 选择适用的 R25 发布契约
 
-本仓库的 Compose/Nginx 配置描述旧 Docker 架构，包含 SQLite Core API，已统一要求显式 `legacy` profile。现有国画 R25 生产使用 PostgreSQL、Core、Web、Guide、Critic，现场映射见 [R25 运行映射](r25-runtime.md)。CI 验证旧模板以及新发布事务测试；仓库中出现发布代码不代表它已经安装到服务器。合并、CI 与实际生产切换必须分别记录。
+先核实目标主机已安装的控制器、策略版本、运行身份和未完成事务。依据实际前置版本选择[Core 与 Web 后继发布](assistant-illustration-core-successor.md)、[AI 源码清单](../r25/AI_RELEASE_CONTRACT.md)或[社区代码发布](community-code-publication.md)。检查共享发布锁、制品身份、依赖兼容、回退目标与实际验收结果。安装控制器、服务切换和数据迁移分别留存证据。
 
-2026-10-10 已核验当前四组件目录、端口、代码归属及生产基线；Guide/Critic 源码已纳入 AI 仓库。Deploy 的职责是保存固定 R25 控制器及其发布契约，`release` 工作流只产出带完整摘要清单的安装制品。Core 和 AI 的工作流仅在各仓库 `R25_DEPLOY_ENABLED=true` 时调用已安装的控制器；当前保持关闭。详细约束见 [Core 发布契约](../r25/CORE_RELEASE_CONTRACT.md) 与 [AI 发布契约](../r25/AI_RELEASE_CONTRACT.md)。
-
-扩容暂不可用，因此服务器控制器安装和生产切换留待后续窗口。接通前仍需：
-
-- 刷新磁盘、当前代码及配置摘要，确认没有漂移，并完成 GitHub Linux 必需检查与审查。
-- 安装并验收经过审核的 Deploy 控制器，确认身份检查、组件互斥和显式恢复入口。
-- 补齐各组件的生产环境 SSH 配置和可信主机公钥；完成实际发布与恢复演练后再启用发布开关。
-- 记录目标 SHA、实际部署 SHA、Actions 结果、组件健康和用户路径结果一致的发布回执。认证后的详情与真实模型调用另行验收，匿名只读检查不证明这两项已经通过。
-
-Core 首版只接受与现场运行 payload 等价的重新构建，业务源码或依赖升级还需更新验收契约。AI 首版允许已纳管文件的源码更新，但拒绝依赖变化和清单外的新运行模块。不能把这轮准备工作写成任意业务版本自动发布已经完成。
-
+匿名只读检查、认证后的详情、真实模型调用分别记录验证范围。
 服务器环境变量、密钥、数据库、画作图片和模型权重保存在各自的运行或数据管理位置。协作仓库保存代码、示例配置和流程证据；实际凭据通过受控的部署环境提供。
+
+### 历史基线
+
+[2026-10-10 运行映射](r25-runtime.md)记录当时的四组件版本与扩容限制。当时控制器安装和生产切换待后续窗口，Core 和 AI 发布开关保持关闭。[Core 首版](../r25/CORE_RELEASE_CONTRACT.md)只接受运行内容等价的重新构建，AI 首版只允许原清单内源码更新。保留该记录用于追溯，当前开关、磁盘空间和已部署版本以现场核验为准。

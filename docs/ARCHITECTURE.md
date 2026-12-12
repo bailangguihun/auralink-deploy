@@ -12,11 +12,18 @@ flowchart TD
     API --> Guide[Guide · 内部导览服务]
     API --> Critic[Critic · 内部评析服务]
     API --> Media[现有画作和媒体目录]
+    Web -->|社区 HTTP| Community[独立 Node 社区服务]
+    User -->|社区同源 WebSocket| Gateway[同源升级代理]
+    Gateway --> Community
+    Community -->|核验平台身份| API
+    Community --> PG
+    Community --> Private[社区私有媒体]
 ```
 
 公开页面由 Web 提供，浏览器使用 `https://api.artlive.top` 获取目录和媒体。
-Guide、Critic 由 Core 通过内部接口调用。R25 当前运行目录及版本核验说明见
-[R25 运行映射](r25-runtime.md)。
+Guide、Critic 由 Core 通过内部接口调用。社区的 Node 服务随 Core 仓库单独打包，见
+[社区 2.0 路由与迁移约定](community-reference-v2-publication.md)。图中展示接口关系。
+[R25 运行映射](r25-runtime.md)记录 2026-10-10 的历史基线，当前安装以实际回执和运行核验为准。
 
 不同仓库的 Actions concurrency 不能互相串行化。涉及生产切换的流程必须持有
 同一个服务器发布锁，再核验当前版本、进程身份和数据兼容性。
