@@ -1,4 +1,8 @@
-# R25 Core 发布第一版：待安装
+# R25 Core 首版与后继契约
+
+> 下文的待安装状态、现场 JAR 和部署步骤属于 2026-10-10 的首版基线。后续变更先核对已安装策略与实际版本，再按 [Assistant 首发](../docs/assistant-release.md)、[插图版后继发布](../docs/assistant-illustration-core-successor.md)及 [Core 工作流](https://github.com/bailangguihun/auralink-core-api/blob/main/.github/workflows/deploy.yml)选择适用入口。不能据首版记录推断当前开关或重新安装控制器。
+
+## 首版记录
 
 这是待审查、待 CI 和现场验收的实现。本轮不安装或切换生产；当前服务器继续使用原控制器。磁盘扩容、主机公钥绑定和上线窗口完成后，才打开 R25_DEPLOY_ENABLED。候选构建成功不代表生产已发布。
 
