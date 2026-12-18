@@ -15,6 +15,20 @@ TABLE = 'community.v2_expert_archives'
 SEQUENCE = TABLE + '_id_seq'
 RECEIPT = 'community.archive_publication_receipt'
 
+# Compute under the same fixed search_path on both sides of a lost reply.
+# Object IDs and table data deliberately do not form part of the definition.
+SHAPE_SQL = f"""SELECT encode(sha256(convert_to(jsonb_build_array(
+  (SELECT jsonb_agg(jsonb_build_array(attname, format_type(atttypid,atttypmod),
+          attnotnull,attidentity,pg_get_expr(adbin,adrelid)) ORDER BY attnum)
+   FROM pg_attribute LEFT JOIN pg_attrdef ON attrelid=adrelid AND attnum=adnum
+   WHERE attrelid='{TABLE}'::regclass AND attnum>0 AND NOT attisdropped),
+  (SELECT jsonb_agg(jsonb_build_array(conname,pg_get_constraintdef(oid),convalidated) ORDER BY conname)
+   FROM pg_constraint WHERE conrelid='{TABLE}'::regclass),
+  (SELECT jsonb_agg(jsonb_build_array(pg_get_indexdef(indexrelid),indisvalid,indisready)
+                    ORDER BY pg_get_indexdef(indexrelid) COLLATE "C")
+   FROM pg_index WHERE indrelid='{TABLE}'::regclass)
+)::text,'UTF8')),'hex')"""
+
 
 def _begin(*, read_only):
     mode = ' READ ONLY' if read_only else ''
@@ -32,6 +46,7 @@ DO $guard$ BEGIN
      (SELECT count(*) FROM community.reference_publication_receipt) <> 1 OR
      NOT EXISTS (SELECT FROM community.reference_publication_receipt
                  WHERE migration_sha256='{REFERENCE_SHA}' AND schema_version=3) OR
+     NOT has_schema_privilege('{RUNTIME}', 'community', 'USAGE') OR
      has_schema_privilege('{RUNTIME}', 'community', 'CREATE')
   THEN RAISE EXCEPTION 'Expected the reviewed Community schema 3 and runtime role'; END IF;
 END $guard$;
@@ -43,18 +58,23 @@ def _verify(operation):
          'community_archive_operation')
     return f"""DO $verify$ BEGIN
   IF (SELECT count(*) FROM {RECEIPT}) <> 1 OR
-     NOT EXISTS (SELECT FROM {RECEIPT} WHERE operation_id='{operation}' AND migration_sha256='{ARCHIVE_SHA}') OR
+     NOT EXISTS (SELECT FROM {RECEIPT} WHERE operation_id='{operation}'
+                 AND migration_sha256='{ARCHIVE_SHA}' AND shape_sha256=({SHAPE_SQL})) OR
      pg_get_serial_sequence('{TABLE}', 'id')::regclass IS DISTINCT FROM '{SEQUENCE}'::regclass OR
-     NOT EXISTS (SELECT FROM pg_index WHERE indrelid='{TABLE}'::regclass
-                 AND indexrelid='community.v2_expert_archives_one_personal'::regclass
-                 AND indisunique AND indisvalid) OR
+     EXISTS (SELECT FROM pg_class WHERE oid IN ('{TABLE}'::regclass,'{SEQUENCE}'::regclass,'{RECEIPT}'::regclass)
+             AND (relowner <> '{MIGRATOR}'::regrole OR relrowsecurity OR relforcerowsecurity)) OR
+     has_any_column_privilege(0::oid, '{TABLE}', 'SELECT,INSERT,UPDATE,REFERENCES') OR
+     has_sequence_privilege(0::oid, '{SEQUENCE}', 'USAGE') OR
      NOT has_table_privilege('{RUNTIME}', '{TABLE}', 'SELECT') OR
      NOT has_table_privilege('{RUNTIME}', '{TABLE}', 'INSERT') OR
      NOT has_table_privilege('{RUNTIME}', '{TABLE}', 'UPDATE') OR
-     has_table_privilege('{RUNTIME}', '{TABLE}', 'DELETE,TRUNCATE,REFERENCES,TRIGGER') OR
+     has_table_privilege('{RUNTIME}', '{TABLE}', 'DELETE,TRUNCATE,TRIGGER') OR
+     has_any_column_privilege('{RUNTIME}', '{TABLE}',
+         'REFERENCES,SELECT WITH GRANT OPTION,INSERT WITH GRANT OPTION,UPDATE WITH GRANT OPTION') OR
      NOT has_sequence_privilege('{RUNTIME}', '{SEQUENCE}', 'USAGE') OR
-     has_sequence_privilege('{RUNTIME}', '{SEQUENCE}', 'SELECT,UPDATE') OR
-     has_table_privilege('{RUNTIME}', '{RECEIPT}', 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+     has_sequence_privilege('{RUNTIME}', '{SEQUENCE}', 'SELECT,UPDATE,USAGE WITH GRANT OPTION') OR
+     has_any_column_privilege('{RUNTIME}', '{RECEIPT}', 'SELECT,INSERT,UPDATE,REFERENCES') OR
+     has_table_privilege('{RUNTIME}', '{RECEIPT}', 'DELETE,TRUNCATE,TRIGGER')
   THEN RAISE EXCEPTION 'Archive operation or runtime grants differ'; END IF;
 END $verify$;
 """
@@ -69,9 +89,9 @@ def archive_schema_sql(migration, operation):
     body = migration.decode().split('BEGIN;\n', 1)[1].rsplit('COMMIT;', 1)[0]
     body = body.replace('IF NOT EXISTS ', '')
     grants = f"""CREATE TABLE {RECEIPT} (
-  operation_id char(32) PRIMARY KEY, migration_sha256 char(64) NOT NULL
+  operation_id char(32) PRIMARY KEY, migration_sha256 char(64) NOT NULL, shape_sha256 char(64) NOT NULL
 );
-INSERT INTO {RECEIPT} VALUES ('{operation}', '{ARCHIVE_SHA}');
+INSERT INTO {RECEIPT} VALUES ('{operation}', '{ARCHIVE_SHA}', ({SHAPE_SQL}));
 REVOKE ALL ON TABLE {TABLE}, {RECEIPT} FROM PUBLIC, {RUNTIME};
 REVOKE ALL ON SEQUENCE {SEQUENCE} FROM PUBLIC, {RUNTIME};
 GRANT SELECT, INSERT, UPDATE ON TABLE {TABLE} TO {RUNTIME};

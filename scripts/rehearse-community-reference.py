@@ -324,9 +324,27 @@ class Fixture:
                             ('receipt', f'DELETE FROM {archives.RECEIPT};')]:
             result = self.sql('archive-denied-' + name, query, runtime=True, success=False)
             assert result.returncode and b'permission denied' in result.stderr.lower()
-        self.sql('archive-drift', f'GRANT DELETE ON {table} TO {migration.RUNTIME};')
-        assert self.sql('archive-reject-drift', verify, success=False).returncode
-        self.sql('archive-restore', f'REVOKE DELETE ON {table} FROM {migration.RUNTIME};')
+        for name, grant in [('delete', f'DELETE ON {table}'),
+                            ('references', f'REFERENCES(kind) ON {table}'),
+                            ('receipt-column', f'UPDATE(operation_id) ON {archives.RECEIPT}'),
+                            ('receipt-read', f'SELECT ON {archives.RECEIPT}')]:
+            self.sql('archive-grant-' + name, f'GRANT {grant} TO {migration.RUNTIME};')
+            assert self.sql('archive-reject-' + name, verify, success=False).returncode
+            self.sql('archive-revoke-' + name, f'REVOKE {grant} FROM {migration.RUNTIME};')
+        self.sql('archive-grant-public', f'GRANT SELECT ON {table} TO PUBLIC;')
+        assert self.sql('archive-reject-public', verify, success=False).returncode
+        self.sql('archive-revoke-public', f'REVOKE SELECT ON {table} FROM PUBLIC;')
+        self.sql('archive-grant-option', f'GRANT INSERT ON {table} TO {migration.RUNTIME} WITH GRANT OPTION;')
+        assert self.sql('archive-reject-option', verify, success=False).returncode
+        self.sql('archive-revoke-option', f'REVOKE GRANT OPTION FOR INSERT ON {table} FROM {migration.RUNTIME};')
+        self.sql('archive-no-usage', f'REVOKE USAGE ON SCHEMA community FROM {migration.RUNTIME};')
+        assert self.sql('archive-reject-no-usage', verify, success=False).returncode
+        self.sql('archive-restore-usage', f'GRANT USAGE ON SCHEMA community TO {migration.RUNTIME};')
+        index = 'v2_expert_archives_one_personal'
+        original = self.read('archive-index', f"SELECT pg_get_indexdef('community.{index}'::regclass);")
+        self.sql('archive-replace-index', f'DROP INDEX community.{index}; CREATE UNIQUE INDEX {index} ON {table}(id);')
+        assert self.sql('archive-reject-index', verify, success=False).returncode
+        self.sql('archive-restore-index', f'DROP INDEX community.{index}; {original};')
         self.sql('archive-recheck', verify)
         assert self.read('archive-retained', f'SELECT revision FROM {table};') == '2'
         self.ok('archive-runtime-privileges-personal-uniqueness-and-grant-drift')
