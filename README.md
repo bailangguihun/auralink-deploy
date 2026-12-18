@@ -37,7 +37,7 @@ ArtLIVE 多仓库系统的部署配置与发布控制中心。该仓库维护 R2
 | --- | --- | --- |
 | 助手备份 | [备份与恢复约定](docs/assistant-release.md) · [控制器](r25/assistant_backup.py)。备份与保留清理分别核验，失败时先查事务记录 | [工作流模拟](r25/test_assistant_backup_workflow.py)使用本地 SSH 替身，[备份测试](r25/test_assistant_backup.py)模拟数据库和服务生命周期 |
 | 智能评析 | [AI 发布契约](r25/AI_RELEASE_CONTRACT.md) · [后继预检](docs/assistant-illustration-core-successor.md)。评析准入与助手生成分别控制，预检通过不授权发布 | [暂停标记](r25/test_assistant_backup.py) · [候选身份](r25/test_assistant_rollout_prepare.py) · [源码切换与回退](r25/test_assistant_illustration_ai_runtime.py) |
-| 社区 | [制品校验](r25/community_bundle.py) · [schema 3 迁移](docs/community-reference-v2-publication.md) · [迁移后的代码发布](docs/community-code-publication.md)。后者只更新 Node 代码 | [迁移演练](scripts/rehearse-community-reference.py) · [代码包事务](r25/test_community_code_package.py) |
+| 社区 | [制品校验](r25/community_bundle.py) · [schema 3 迁移](docs/community-reference-v2-publication.md) · [作品档案增量](docs/community-archives.md) · [迁移后的代码发布](docs/community-code-publication.md)。后者只更新 Node 代码 | [迁移演练](scripts/rehearse-community-reference.py) · [代码包事务](r25/test_community_code_package.py) |
 
 ## 目录结构
 
