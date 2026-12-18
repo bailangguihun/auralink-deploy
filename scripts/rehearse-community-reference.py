@@ -26,6 +26,7 @@ from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'r25'))
+import community_archives as archives
 import community_migration as migration
 from community_host import ReferenceDatabase, identity
 
@@ -290,8 +291,52 @@ class Fixture:
             assert database.status(preserved=False) == 'COMMITTED'
         self.ok('default-adapter-refuses-missing-canonical-post-and-comment-projections')
 
+    def archives(self, sql):
+        """Exercise the separate add-on only after the schema-3 checks."""
+        verify = archives.archive_verify_sql('d' * 32)
+        absent = "SELECT to_regclass('community.v2_expert_archives') IS NULL AND " \
+                 "to_regclass('community.archive_publication_receipt') IS NULL;"
+        broken = sql.replace(b'GRANT USAGE ON SEQUENCE', b'SELECT 1/0;\nGRANT USAGE ON SEQUENCE', 1)
+        assert broken != sql
+        failure = self.sql('archive-failure', broken, success=False)
+        assert failure.returncode and b'division by zero' in failure.stderr
+        assert self.read('archive-rollback', absent) == 't'
+        self.ok('archive-ddl-and-grants-roll-back-together')
+
+        before = self.receipts('archive-prior-receipts')
+        self.sql('archive-commit', sql)
+        self.sql('archive-reconcile', verify)
+        assert self.sql('archive-wrong-id', archives.archive_verify_sql('e' * 32), success=False).returncode
+        assert self.sql('archive-replay', sql, success=False).returncode
+        assert self.receipts('archive-after-replay') == before
+        self.ok('archive-verified-with-original-operation-only-and-no-ledger-change')
+
+        table = archives.TABLE
+        personal = f"INSERT INTO {table}(owner,kind,payload) VALUES (303,'personal','{{}}');"
+        self.sql('archive-create', personal, runtime=True)
+        duplicate = self.sql('archive-duplicate', personal, runtime=True, success=False)
+        assert duplicate.returncode and b'v2_expert_archives_one_personal' in duplicate.stderr
+        updated = self.sql('archive-edit', f"UPDATE {table} SET revision=revision+1 RETURNING revision;",
+                           runtime=True)
+        assert updated.stdout.strip() == b'2'
+        for name, query in [('delete', f'DELETE FROM {table};'),
+                            ('reset', f"SELECT setval('{archives.SEQUENCE}',1);"),
+                            ('receipt', f'DELETE FROM {archives.RECEIPT};')]:
+            result = self.sql('archive-denied-' + name, query, runtime=True, success=False)
+            assert result.returncode and b'permission denied' in result.stderr.lower()
+        self.sql('archive-drift', f'GRANT DELETE ON {table} TO {migration.RUNTIME};')
+        assert self.sql('archive-reject-drift', verify, success=False).returncode
+        self.sql('archive-restore', f'REVOKE DELETE ON {table} FROM {migration.RUNTIME};')
+        self.sql('archive-recheck', verify)
+        assert self.read('archive-retained', f'SELECT revision FROM {table};') == '2'
+        self.ok('archive-runtime-privileges-personal-uniqueness-and-grant-drift')
+
     def exercise(self, foundation, learning, reference):
         self.setup(foundation, learning)
+        if self.args.with_archives:
+            path = self.args.core_source / 'community-service/db/004_expert_archives.sql'
+            archive_sql = archives.archive_schema_sql(path.read_bytes(), 'd' * 32)
+            assert self.sql('archive-too-early', archive_sql, success=False).returncode
         before = self.snapshot('legacy-before')
         growth = self.growth_snapshot('growth-before')
         failed = migration.reference_transition_sql(learning, reference, FAILED_OPERATION, self.versions)
@@ -341,6 +386,8 @@ class Fixture:
         self.ok('default-adapter-lost-commit-reply-reconciled-twice-read-only-with-no-replay')
         self.permissions()
         self.adapter_drift(database)
+        if self.args.with_archives:
+            self.archives(archive_sql)
 
     def execute(self, foundation, learning, reference):
         outcome = 'FAIL'
@@ -366,6 +413,7 @@ def main():
     for name in ['pg-bin', 'core-source', 'fixture']:
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--pg-lib', type=Path)
+    parser.add_argument('--with-archives', action='store_true', help='Also rehearse the separate 004 add-on')
     args = parser.parse_args()
     args.pg_bin, args.core_source, args.fixture = [path.resolve() for path in
                                                   [args.pg_bin, args.core_source, args.fixture]]
@@ -399,6 +447,8 @@ def main():
         report = {'result': 'PASS' if len(reports) == 2 else 'FAIL', 'cases': reports,
                   'production': False, 'existingClusterConnections': 0, 'providerCalls': 0,
                   'migrationDigests': {'002': migration.LEARNING_SHA, '003': migration.REFERENCE_SHA}}
+        if args.with_archives:
+            report['migrationDigests']['004'] = archives.ARCHIVE_SHA
         (args.fixture / 'RESULT.json').write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps({'result': report['result'], 'cases': len(reports),
                       'checks': sum(len(case['checks']) for case in reports),

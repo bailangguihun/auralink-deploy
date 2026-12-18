@@ -26,14 +26,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: bailangguihun/auralink-core-api
-          ref: 76910cb9df32c0e9d4c7a711f279a19135fddcc3
+          ref: 8297816cf9370cf7c674012616fb7a5b9bbc933e
           path: .reference-core-fixture
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Rehearse exact schema 1 and schema 2 forward transitions
-        run: python -B scripts/rehearse-community-reference.py --pg-bin /usr/lib/postgresql/16/bin --core-source .reference-core-fixture --fixture "$RUNNER_TEMP/community-reference"
+      - name: Rehearse schema 1 and schema 2 transitions and the separate archive add-on
+        run: python -B scripts/rehearse-community-reference.py --with-archives --pg-bin /usr/lib/postgresql/16/bin --core-source .reference-core-fixture --fixture "$RUNNER_TEMP/community-reference"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
